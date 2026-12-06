@@ -1077,9 +1077,12 @@
   opacity: 0;
 }
 
-.ferro-box-shell.is-morph-entering::before,
+.ferro-box-shell.is-morph-entering::before {
+  animation: ferro-rim-bloom 0.54s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 .ferro-box-shell.is-morph-exiting::before {
-  animation: ferro-rim-bloom 0.56s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: ferro-rim-bloom 0.32s cubic-bezier(0.32, 0.72, 0, 1) forwards;
 }
 
 .ferro-box-shell.is-morph-entering {
@@ -1102,14 +1105,14 @@
 
 .ferro-box-shell.is-morph-exiting {
   transition:
-    width 0.52s cubic-bezier(0.22, 1, 0.36, 1),
-    max-width 0.52s cubic-bezier(0.22, 1, 0.36, 1),
-    min-height 0.52s cubic-bezier(0.22, 1, 0.36, 1),
-    height 0.52s cubic-bezier(0.22, 1, 0.36, 1),
-    border-radius 0.5s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.34s ease 0.16s,
-    border-color 0.32s ease 0.16s,
-    background-color 0.34s ease 0.14s;
+    width 0.36s cubic-bezier(0.38, 0.05, 0.22, 1),
+    max-width 0.36s cubic-bezier(0.38, 0.05, 0.22, 1),
+    min-height 0.36s cubic-bezier(0.38, 0.05, 0.22, 1),
+    height 0.36s cubic-bezier(0.38, 0.05, 0.22, 1),
+    border-radius 0.34s cubic-bezier(0.38, 0.05, 0.22, 1),
+    box-shadow 0.24s ease 0.08s,
+    border-color 0.22s ease 0.08s,
+    background-color 0.24s ease 0.06s;
 }
 
 .ferro-voice-box {
@@ -1134,9 +1137,9 @@
   transform: scale(1);
   filter: blur(0px);
   transition:
-    opacity 0.26s ease 0.22s,
-    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1) 0.2s,
-    filter 0.24s ease 0.22s;
+    opacity 0.2s ease 0.12s,
+    transform 0.24s cubic-bezier(0.38, 0.05, 0.22, 1) 0.1s,
+    filter 0.2s ease 0.12s;
 }
 
 .ferro-box-shell.is-morph-entering .ferro-input-layer,

@@ -369,7 +369,7 @@ export function ChatTab({
       morphTimerRef.current = null;
       setMorphPhase('idle');
       setMorphBoxStyle(undefined);
-    }, 540);
+    }, 405);
   };
 
   const setVoiceModeSync = (next: VoiceOrbMode) => {

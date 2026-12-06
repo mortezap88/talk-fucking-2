@@ -184,11 +184,19 @@ export function FerrofluidOrb({
       }
     };
 
+    const clearFullCanvas = () => {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.restore();
+    };
+
     const renderChromaticOrb = () => {
       if (width <= 0 || height <= 0) return;
-      ctx.clearRect(0, 0, width, height);
+      clearFullCanvas();
       if (visualAlpha <= 0.004) return;
 
+      const alphaOut = visualAlpha * visualAlpha * (3 - 2 * visualAlpha);
       const isDark = document.documentElement.classList.contains('dark');
       const cx = width * 0.5;
       const cy = height * 0.5;
@@ -207,7 +215,7 @@ export function FerrofluidOrb({
 
       // Subtle atmospheric plasma halo only during capsule-to-orb condensation/expansion
       if (capsuleMix > 0.03 || impulse > 0.08) {
-        const haloAlpha = Math.min(0.32, (capsuleMix * 0.26 + impulse * 0.14) * visualAlpha);
+        const haloAlpha = Math.min(0.32, (capsuleMix * 0.26 + impulse * 0.14) * alphaOut);
         const haloRx = Math.max(rxBase * 1.16, 40);
         const haloRy = Math.max(ryBase * 1.45, 28);
         ctx.save();
@@ -234,7 +242,7 @@ export function FerrofluidOrb({
         const s = lerp(ch.listen.s, ch.speak.s, cMix);
         const lBase = lerp(ch.listen.l, ch.speak.l, cMix);
         const l = isDark ? lBase : Math.max(36, lBase - 4);
-        const a = lerp(ch.listen.a, ch.speak.a, cMix) * visualAlpha;
+        const a = lerp(ch.listen.a, ch.speak.a, cMix) * alphaOut;
 
         // Horizontal stream convergence during capsule morph, tightening cleanly to orb offset
         const ox = cx + ch.ox * splitAmp * (1 + capsuleMix * 6.5);
@@ -280,15 +288,23 @@ export function FerrofluidOrb({
 
       const currentPhase = phaseRef.current;
       const shouldShow = currentPhase === 'entering' || currentPhase === 'active';
-      const targetAlpha = shouldShow ? 1 : 0;
-      const alphaRate = shouldShow ? 8.5 : 3.4;
+
+      if (currentPhase === 'idle' && !isActiveRef.current) {
+        visualAlpha = 0;
+        clearFullCanvas();
+        rafId = null;
+        lastTimestamp = 0;
+        return;
+      }
+
       if (prefersReducedMotion) {
-        visualAlpha = targetAlpha;
+        visualAlpha = shouldShow ? 1 : 0;
+      } else if (shouldShow) {
+        visualAlpha += (1 - visualAlpha) * (1 - Math.exp(-dt * 8.5));
+        if (visualAlpha > 0.995) visualAlpha = 1;
       } else {
-        visualAlpha += (targetAlpha - visualAlpha) * (1 - Math.exp(-dt * alphaRate));
-        if (Math.abs(targetAlpha - visualAlpha) < 0.005) {
-          visualAlpha = targetAlpha;
-        }
+        // Complete fade cleanly before the ~380ms exit morph finishes so zero residue remains
+        visualAlpha = Math.max(0, visualAlpha - dt * 4.4);
       }
 
       const aspect = width / Math.max(1, height);
@@ -327,10 +343,10 @@ export function FerrofluidOrb({
 
       renderChromaticOrb();
 
-      if (currentPhase !== 'idle' || isActiveRef.current || visualAlpha > 0.005) {
+      if (currentPhase !== 'idle' || isActiveRef.current) {
         rafId = window.requestAnimationFrame(loop);
       } else {
-        ctx.clearRect(0, 0, width, height);
+        clearFullCanvas();
         rafId = null;
         lastTimestamp = 0;
       }
@@ -365,7 +381,9 @@ export function FerrofluidOrb({
     <canvas
       ref={canvasRef}
       aria-hidden="true"
-      className="absolute inset-0 w-full h-full z-[1] pointer-events-none"
+      className={`absolute inset-0 w-full h-full z-[1] pointer-events-none ${
+        phase === 'idle' ? 'opacity-0' : 'opacity-100'
+      }`}
     />
   );
 }

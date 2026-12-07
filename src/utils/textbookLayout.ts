@@ -2521,6 +2521,8 @@ const TIER2_KEYWORD =
   '(?:گفتار|درس|مبحث|جلسه|پودمان|موضوع|lesson|lecture|section|sec\\.?|topic|session|subunit)';
 const TIER3_ACTIVITY_KEYWORD =
   '(?:فعالیت|فکر\\s*کنید|بیشتر\\s*بدانید|گفت[‌\\s]*و[‌\\s]*گو\\s*کنید|جمع[‌\\s]*آوری\\s*اطلاعات|خود\\s*را\\s*بیازمایید|آزمایش(?:\\s*کنید)?|کار\\s*در\\s*کلاس|واژه[‌\\s]*شناسی|ترمینولوژی|terminology|glossary|activity|experiment|lab(?:oratory)?|think\\s+about\\s+it|learn\\s+more|discussion|exercise)';
+const TIER3_STRUCTURAL_KEYWORD =
+  '(?:لایه|مرحله|گام|پله|بخش\\s+فرعی|layer|stage|step|phase)';
 
 const BARE_TIER1_RE = new RegExp(
   `^(${TIER1_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN})\\s*[:\\-–—ـ.]?\\s*$`,
@@ -2532,11 +2534,11 @@ const PREFIXED_TIER1_RE = new RegExp(
 );
 
 const BARE_TIER2_RE = new RegExp(
-  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*[:\\-–—ـ.]?\\s*$`,
+  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[-–—]?\\s*[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*[:\\-–—ـ.]?\\s*$`,
   'i'
 );
 const PREFIXED_TIER2_RE = new RegExp(
-  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*(?:[:\\-–—ـ.]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
+  `^(${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|[-–—]?\\s*[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+)\\s*(?:[:\\-–—ـ.]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
   'i'
 );
 
@@ -2548,10 +2550,18 @@ const PREFIXED_TIER3_ACTIVITY_RE = new RegExp(
   `^(${TIER3_ACTIVITY_KEYWORD}(?:\\s+${ORDINAL_OR_NUM_TOKEN})?)\\s*(?:[:\\-–—ـ]+\\s*|\\s+[-–—ـ]\\s*|\\s+)(.+)$`,
   'i'
 );
+const BARE_TIER3_STRUCTURAL_RE = new RegExp(
+  `^(${TIER3_STRUCTURAL_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN})\\s*[:\\-–—ـ.]?\\s*$`,
+  'i'
+);
+const PREFIXED_TIER3_STRUCTURAL_RE = new RegExp(
+  `^(${TIER3_STRUCTURAL_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN})\\s*(?:[:\\-–—ـ]+\\s*|\\s+[-–—ـ]\\s*)(.+)$`,
+  'i'
+);
 const DECIMAL_TIER3_RE = /^[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+(?:\s|$|[:\-–—ـ.])/;
 
 const NON_MERGEABLE_NEXT_HEADING_RE = new RegExp(
-  `^(?:${TIER1_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER3_ACTIVITY_KEYWORD}|شکل\\s*[0-9۰-۹٠-٩]|جدول\\s*[0-9۰-۹٠-٩]|figure\\s*[0-9]|fig\\.?\\s*[0-9]|table\\s*[0-9])(?:\\b|\\s|$|[:\\-–—ـ.])`,
+  `^(?:${TIER1_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER2_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|${TIER3_ACTIVITY_KEYWORD}|${TIER3_STRUCTURAL_KEYWORD}\\s+${ORDINAL_OR_NUM_TOKEN}|شکل\\s*[0-9۰-۹٠-٩]|جدول\\s*[0-9۰-۹٠-٩]|figure\\s*[0-9]|fig\\.?\\s*[0-9]|table\\s*[0-9])(?:\\b|\\s|$|[:\\-–—ـ.])`,
   'i'
 );
 
@@ -2579,6 +2589,14 @@ export interface ParsedHeadingParts {
   tierHint: 1 | 2 | 3 | null;
 }
 
+function normalizeNumericSectionLabel(raw: string): string {
+  const cleaned = raw.trim().replace(/^[-–—]\s*/, '');
+  if (/^[0-9۰-۹٠-٩]+(?:[-–—][0-9۰-۹٠-٩]+)+$/.test(cleaned)) {
+    return cleaned.replace(/[-–—]/g, '.');
+  }
+  return cleaned;
+}
+
 /**
  * Splits a combined heading like "فصل ۴ — گردش مواد در بدن" or "گفتار ۱: قلب"
  * or "Chapter 4 — Circulation" or "4.1 Heart Anatomy" into its structural label
@@ -2601,11 +2619,15 @@ export function splitHeadingLabelAndTitle(headingText: string): ParsedHeadingPar
 
   const bare2 = cleaned.match(BARE_TIER2_RE);
   if (bare2) {
-    return { label: null, title: bare2[1].trim(), tierHint: 2 };
+    return { label: null, title: normalizeNumericSectionLabel(bare2[1]), tierHint: 2 };
   }
   const pref2 = cleaned.match(PREFIXED_TIER2_RE);
   if (pref2 && pref2[2].trim()) {
-    return { label: pref2[1].trim(), title: pref2[2].trim(), tierHint: 2 };
+    return {
+      label: normalizeNumericSectionLabel(pref2[1]),
+      title: pref2[2].trim(),
+      tierHint: 2,
+    };
   }
 
   const bare3 = cleaned.match(BARE_TIER3_ACTIVITY_RE);
@@ -2631,8 +2653,30 @@ export function splitHeadingLabelAndTitle(headingText: string): ParsedHeadingPar
     }
     return { label, title, tierHint: 3 };
   }
+
+  const bareStruct3 = cleaned.match(BARE_TIER3_STRUCTURAL_RE);
+  if (bareStruct3) {
+    return {
+      label: null,
+      title: bareStruct3[1].trim(),
+      tierHint: 3,
+    };
+  }
+  const prefStruct3 = cleaned.match(PREFIXED_TIER3_STRUCTURAL_RE);
+  if (prefStruct3 && prefStruct3[2].trim()) {
+    return {
+      label: prefStruct3[1].trim(),
+      title: prefStruct3[2].trim(),
+      tierHint: 3,
+    };
+  }
+
   if (DECIMAL_TIER3_RE.test(cleaned)) {
-    return { label: null, title: cleaned, tierHint: 3 };
+    const dotted = cleaned.replace(
+      /^([0-9۰-۹٠-٩]+(?:[-–—][0-9۰-۹٠-٩]+){2,})/,
+      (m) => m.replace(/[-–—]/g, '.')
+    );
+    return { label: null, title: dotted, tierHint: 3 };
   }
 
   return { label: null, title: cleaned, tierHint: null };
@@ -2780,6 +2824,16 @@ function quoteBlockStartsIndependentCard(strippedLines: string[]): boolean {
   return false;
 }
 
+const GOAL_HEADER_LINE_RE =
+  /^(?:\[!GOAL\]|\[!OBJECTIVES?\]|\[!FOCUS\]|(?:هدف(?:\s+(?:این\s+)?فصل|\s+درس)?|اهداف(?:\s+یادگیری)?)(?=$|\s|[:：\-–—])|chapter\s+goal\b|learning\s+objectives?\b)/i;
+
+function isGoalQuoteRun(strippedLines: string[]): boolean {
+  const first = getNonEmptyTrimmedLines(strippedLines)[0] || '';
+  if (!first) return false;
+  const plain = stripTitleEmphasis(first.replace(/^#{1,6}\s+/, ''));
+  return GOAL_HEADER_LINE_RE.test(plain);
+}
+
 function isMergeableProseContinuationRun(lines: string[]): boolean {
   const nonEmpty = getNonEmptyTrimmedLines(lines);
   if (nonEmpty.length === 0) return false;
@@ -2787,7 +2841,10 @@ function isMergeableProseContinuationRun(lines: string[]): boolean {
   if (/^#{1,6}\s+/.test(first)) return false;
   if (/^(?:```+|~~~+|\$\$|\\\[|---+|\*\*\*+|___+)$/.test(first)) return false;
   if (/^\[\[\s*(?:TB_FIG_\d+|IMAGE_BOX|IMAGE_SLOT|DOCX_IMG_\d+)/i.test(first)) return false;
-  if (splitHeadingLabelAndTitle(first).tierHint !== null && nonEmpty.length === 1) return false;
+  if (STANDALONE_LIST_LINE_RE.test(first)) return false;
+  if (isPipeTableRowCandidate(first) || isMarkdownTableSeparatorLine(first)) return false;
+  if (CALLOUT_KEYWORD_LINE_RE.test(stripTitleEmphasis(first))) return false;
+  if (splitHeadingLabelAndTitle(first).tierHint !== null) return false;
   if (isBoxDrawingLine(lines[0] || '')) return false;
   return true;
 }
@@ -2941,7 +2998,8 @@ export function unifySplitMarkdownCallouts(rawMarkdown: string): string {
 
       if (
         candidate.kind === 'other' &&
-        isCalloutHeaderOnlyLines(accStripped, true) &&
+        (isCalloutHeaderOnlyLines(accStripped, true) ||
+          (isGoalQuoteRun(accStripped) && accQuoteLines.length <= 24)) &&
         isMergeableProseContinuationRun(candidate.lines)
       ) {
         const lastNonEmptyAcc = accQuoteLines[accQuoteLines.length - 1]?.trim() === '>';
@@ -3413,18 +3471,259 @@ export function mergeSplitTableBlocks(blocks: TextbookConvertedBlock[]): Textboo
   return merged;
 }
 
+const STANDALONE_SECTION_TITLE_TRAILING_VERB_RE =
+  /(?:^|\s)(?:است|نیست|هست|هستند|بود|بودند|شد|شدند|می‌شود|می‌شوند|می‌شد|دارد|دارند|داشت|می‌کند|می‌کنند|کرد|کردند|کنید|بزنید|بگردید|ببینید|می‌رویم|می‌گوییم|می‌بینید|می‌خوانیم|بخوانید|is|are|was|were|have|has|had|can|will|must|should)$/i;
+
+const STANDALONE_LIST_LINE_RE =
+  /^(?:[-*•▪◦‣]\s+|[0-9۰-۹٠-٩]{1,3}[.)]\s+|[a-zA-Z][.)]\s+|(?:الف|ب|پ|ت|ث|ج|چ|ح|خ|د|ذ|ر|ز|ژ|س|ش|ص|ض|ط|ظ|ع|غ|ف|ق|ک|گ|ل|م|ن|و|هـ|ه|ی)\s*[.)\-–]\s+)/;
+
+const UNWRAPPABLE_START_RE =
+  /^(?:#{1,6}\s+|>|```|~~~|\$\$|\\\[|\[\[|\||---+|\*\*\*+|___+|[-*•▪◦‣]\s+|[0-9۰-۹٠-٩]{1,3}[.)]\s+|[a-zA-Z][.)]\s+|(?:الف|ب|پ|ت|ث|ج|چ|ح|خ|د|ذ|ر|ز|ژ|س|ش|ص|ض|ط|ظ|ع|غ|ف|ق|ک|گ|ل|م|ن|و|هـ|ه|ی)\s*[.)\-–]\s+)/;
+
+function hasUnclosedInlinePair(text: string): boolean {
+  const openParens = (text.match(/\(/g) || []).length;
+  const closeParens = (text.match(/\)/g) || []).length;
+  if (openParens > closeParens) return true;
+  const openGuillemets = (text.match(/«/g) || []).length;
+  const closeGuillemets = (text.match(/»/g) || []).length;
+  if (openGuillemets > closeGuillemets) return true;
+  const openBrackets = (text.match(/\[/g) || []).length;
+  const closeBrackets = (text.match(/\]/g) || []).length;
+  if (openBrackets > closeBrackets) return true;
+  return false;
+}
+
+const SOFT_WRAP_CONTINUATION_START_RE =
+  /^(?:[a-z]|[,،;؛)»\]]|(?:و|یا|که|به|در|از|با|تا|بر|را|برای|روی|زیر|توسط|هنگام|است|نیست|هست|هستند|بود|شد|می‌شود|می‌شوند|می‌کند|می‌کنند|دارد|دارند|کرد|کردند|گیر)(?=$|\s|[،,.;:؟!])|(?:and|or|but|to|of|in|on|with|for|the|that|which|from|by|as|at)\b)/;
+
+function isSoftWrapJoinCandidate(lineA: string, lineB: string): boolean {
+  const aTrim = lineA.trimEnd();
+  const bTrim = lineB.trim();
+  if (!aTrim.trim() || !bTrim) return false;
+  if (isBoxDrawingLine(lineA) || isBoxDrawingLine(lineB)) return false;
+  if (/^(?:#{1,6}\s+|>|```|~~~|\$\$|\\\[|\[\[|\||---+|\*\*\*+|___+)/.test(aTrim.trimStart())) {
+    return false;
+  }
+  if (/^(?:\*\*[^*\n]+\*\*|__[^_\n]+__)$/.test(aTrim.trim())) return false;
+  if (UNWRAPPABLE_START_RE.test(bTrim)) return false;
+  // Never join across a real structural heading or callout header line
+  const aPlain = cleanHeadingDecoration(aTrim.trim());
+  const splitA = splitHeadingLabelAndTitle(aPlain);
+  if (splitA.tierHint === 1 || splitA.tierHint === 2 || splitA.tierHint === 3) {
+    return false;
+  }
+  if (CALLOUT_KEYWORD_LINE_RE.test(bTrim)) return false;
+  if (splitHeadingLabelAndTitle(bTrim).tierHint !== null) return false;
+  // Never join if previous line ends with true sentence or structural terminating punctuation
+  // (closing delimiters like `)` or `»` only stop wrapping when preceded by sentence punctuation)
+  if (/(?:[.!?؟؛:…۔][»"')\]*_]*)$/.test(aTrim)) return false;
+
+  const isListItemA = STANDALONE_LIST_LINE_RE.test(aTrim.trimStart());
+  if (isListItemA) {
+    const itemBody = aTrim.trimStart().replace(STANDALONE_LIST_LINE_RE, '').trim();
+    if (hasUnclosedInlinePair(itemBody) || /[،,]$/.test(itemBody)) return true;
+    if (SOFT_WRAP_CONTINUATION_START_RE.test(bTrim)) return true;
+    // Colon + substantial mid-sentence prose already started on the same line (e.g. `3. Title: همان رنگ...`)
+    const colonIdx = Math.max(itemBody.indexOf(':'), itemBody.indexOf('：'));
+    if (colonIdx !== -1 && itemBody.slice(colonIdx + 1).trim().length >= 15) {
+      return !/[)»\]]$/.test(aTrim) || SOFT_WRAP_CONTINUATION_START_RE.test(bTrim);
+    }
+    return false;
+  }
+
+  // Unwrap lines with unclosed inline delimiters `(`, `«`, `[` or long / comma-ended wrapped prose
+  return aTrim.trim().length >= 34 || /[،,]$/.test(aTrim) || hasUnclosedInlinePair(aTrim);
+}
+
+/**
+ * Joins mid-sentence hard line wraps (`همان رنگ سبز، آبی\nیا مشکی روی برد`) inside
+ * imported .txt / .docx / pasted prose & list items without collapsing real line breaks,
+ * headings, lists, blockquotes, tables, code fences, or diagrams.
+ */
+export function unwrapSoftWrappedMarkdownLines(rawText: string): string {
+  const normalized = (rawText || '').replace(/\r\n/g, '\n');
+  if (!normalized.includes('\n')) return normalized;
+
+  const lines = normalized.split('\n');
+  const out: string[] = [];
+  let inCodeFence = false;
+  let codeFenceMarker = '';
+  let inDisplayMath = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!inDisplayMath) {
+      const fenceMatch = trimmed.match(/^(```+|~~~+)/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1][0];
+        if (!inCodeFence) {
+          inCodeFence = true;
+          codeFenceMarker = marker;
+        } else if (codeFenceMarker === marker) {
+          inCodeFence = false;
+          codeFenceMarker = '';
+        }
+        out.push(line);
+        continue;
+      }
+    }
+
+    if (inCodeFence) {
+      out.push(line);
+      continue;
+    }
+
+    if (trimmed.startsWith('$$')) {
+      const isSingle = trimmed.length > 2 && trimmed.endsWith('$$');
+      if (!isSingle) inDisplayMath = !inDisplayMath;
+      out.push(line);
+      continue;
+    }
+
+    if (inDisplayMath) {
+      out.push(line);
+      continue;
+    }
+
+    if (out.length > 0 && isSoftWrapJoinCandidate(out[out.length - 1], line)) {
+      out[out.length - 1] = `${out[out.length - 1].trimEnd()} ${trimmed}`;
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out.join('\n');
+}
+
+function mapBoxVariantToBracketTag(variant: SemanticBoxVariant): string {
+  switch (variant) {
+    case 'goal':
+      return '[!GOAL]';
+    case 'tip':
+      return '[!TIP]';
+    case 'trap':
+      return '[!TRAP]';
+    case 'example':
+      return '[!EXAMPLE]';
+    case 'formula':
+      return '[!FORMULA]';
+    case 'vocab':
+      return '[!VOCAB]';
+    case 'compare':
+      return '[!COMPARE]';
+    case 'process':
+      return '[!PROCESS]';
+    case 'summary':
+      return '[!SUMMARY]';
+    case 'key':
+      return '[!KEY]';
+    default:
+      return '[!NOTE]';
+  }
+}
+
+function tryPromoteUnprefixedLine(
+  rawLine: string,
+  nextNonEmptyTrimmed: string
+): { kind: 'heading'; level: number; text: string } | { kind: 'callout'; tag: string; text: string } | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.length > 1500) return null;
+  if (/^[ \t]{2,}/.test(rawLine)) return null;
+  if (
+    UNWRAPPABLE_START_RE.test(trimmed) ||
+    isBoxDrawingLine(rawLine) ||
+    hasUnescapedTablePipe(trimmed)
+  ) {
+    return null;
+  }
+
+  // 1) Explicit unprefixed callout lead-in (e.g. "هدف این فصل: ...", "نکته طلایی: ...", "تذکر: ...")
+  const cleanFirstLead = stripTitleEmphasis(trimmed);
+  if (CALLOUT_KEYWORD_LINE_RE.test(cleanFirstLead)) {
+    const colonMatch = cleanFirstLead.match(/^([^:：\n]{2,65}[:：])\s*(.*)$/);
+    if (colonMatch) {
+      const variant = classifyCalloutVariantFromText(cleanFirstLead);
+      if (variant !== 'quote') {
+        return {
+          kind: 'callout',
+          tag: mapBoxVariantToBracketTag(variant),
+          text: trimmed,
+        };
+      }
+    }
+  }
+
+  // 2) Structural heading lines without `#` (Chapters, Sections like `۴-۱.`, `گفتار ۱`, `4.1`)
+  if (trimmed.length <= 135 && !/[.!?؟؛]\s*[»"')\]*_]*$/.test(trimmed)) {
+    const split = splitHeadingLabelAndTitle(trimmed);
+    if (split.tierHint === 1) {
+      return { kind: 'heading', level: 1, text: trimmed };
+    }
+    if (split.tierHint === 2 && split.title) {
+      const isNumericLabel = Boolean(
+        split.label && /^[0-9۰-۹٠-٩]+[-.][0-9۰-۹٠-٩]+$/.test(split.label)
+      );
+      const startsWithUnitOrRange =
+        /^(?:تا|و|یا|to|V|A|mA|W|Hz|MHz|GHz|Ω|ولت|آمپر|وات|اهم|هرتز)\b/i.test(split.title);
+      if (!isNumericLabel || !startsWithUnitOrRange) {
+        return { kind: 'heading', level: 2, text: trimmed };
+      }
+    }
+    if (
+      split.tierHint === 3 &&
+      trimmed.length <= 120 &&
+      !STANDALONE_SECTION_TITLE_TRAILING_VERB_RE.test(trimmed)
+    ) {
+      return { kind: 'heading', level: 3, text: trimmed };
+    }
+
+    // 3) Concise standalone noun-phrase title immediately introducing a numbered/bulleted list
+    // (e.g. "اجزای ساختاری یک مادربرد موبایل" directly above "1. لایه‌های مسی و عایق...")
+    // Never promote parenthetical notes `(مفهوم ...)`, broken fragments ending in `)`/`؟)`, or continuation clauses
+    const openParenCount = (trimmed.match(/\(/g) || []).length;
+    const closeParenCount = (trimmed.match(/\)/g) || []).length;
+    const isParentheticalOrFragment =
+      /^[(\[«»\])]/.test(trimmed) ||
+      /\)$/.test(trimmed) ||
+      openParenCount !== closeParenCount ||
+      /[.!?؟؛]/.test(trimmed) ||
+      /^(?:و|یا|که|اما|ولی|زیرا|چون|اگر|تا|بلکه)\s+/.test(trimmed);
+
+    if (
+      !isParentheticalOrFragment &&
+      trimmed.length <= 85 &&
+      !/[:：]$/.test(trimmed) &&
+      trimmed.split(/\s+/).length >= 2 &&
+      !STANDALONE_SECTION_TITLE_TRAILING_VERB_RE.test(trimmed) &&
+      !CALLOUT_KEYWORD_LINE_RE.test(trimmed) &&
+      STANDALONE_LIST_LINE_RE.test(nextNonEmptyTrimmed)
+    ) {
+      return { kind: 'heading', level: 3, text: trimmed };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Normalizes markdown lines within a single text block:
- * - Unifies split callout headers and bodies into continuous `>` cards
+ * - Unwraps mid-sentence / mid-parenthesis line breaks BEFORE line promotion
+ * - Unifies split callout headers, multi-paragraph [!GOAL] boxes, and bodies into continuous `>` cards
  * - Collapses stray blank lines inside Markdown tables
  * - Combines separated bare structural labels (`# فصل ۴` + `## گردش مواد در بدن`,
  *   or `> ## بیشتر بدانید` + `> **عنوان**`) into one unified heading
  * - Enforces universal heading hierarchy (`#` for Chapter/Unit, `##` for Lesson/گفتار, `###` for Activity/Subsection)
+ * - Auto-promotes clear unprefixed structural headings (`فصل ۴: ...`, `۴-۱. ...`) & callout lead-ins (`هدف این فصل: ...`)
  * - Normalizes `ترمینولوژی` -> `واژه‌شناسی` when Persian content is present
  */
 export function normalizeMarkdownHeadingHierarchy(rawMarkdown: string): string {
   const normalized = normalizeMarkdownTables(
-    unifySplitMarkdownCallouts((rawMarkdown || '').replace(/\r\n/g, '\n'))
+    unifySplitMarkdownCallouts(
+      unwrapSoftWrappedMarkdownLines((rawMarkdown || '').replace(/\r\n/g, '\n'))
+    )
   );
   if (!normalized.trim()) return normalized;
 
@@ -3468,6 +3767,29 @@ export function normalizeMarkdownHeadingHierarchy(rawMarkdown: string): string {
         if (bareQuoteLabel && bareQuoteLabel.tier === 3) {
           headingMatch = [line, qp, '###', bareQuoteLabel.label] as unknown as RegExpMatchArray;
         }
+      }
+    }
+
+    if (!headingMatch) {
+      let nextNonEmptyTrimmed = '';
+      for (let k = i + 1; k < lines.length; k++) {
+        if (lines[k].trim()) {
+          nextNonEmptyTrimmed = lines[k].trim();
+          break;
+        }
+      }
+      const promoted = tryPromoteUnprefixedLine(line, nextNonEmptyTrimmed);
+      if (promoted?.kind === 'callout') {
+        out.push(`> ${promoted.tag} ${promoted.text}`);
+        continue;
+      }
+      if (promoted?.kind === 'heading') {
+        headingMatch = [
+          line,
+          '',
+          '#'.repeat(promoted.level),
+          promoted.text,
+        ] as unknown as RegExpMatchArray;
       }
     }
 
@@ -3542,7 +3864,7 @@ export function normalizeMarkdownHeadingHierarchy(rawMarkdown: string): string {
     out.push(`${quotePrefix}${'#'.repeat(fixedLevel)} ${rebuiltText}`);
   }
 
-  return out.join('\n');
+  return unifySplitMarkdownCallouts(out.join('\n'));
 }
 
 /**
@@ -3723,7 +4045,7 @@ function measureNormalizedProseLength(texts: string[]): number {
     )
     .replace(/^\s*```(?:diagram|mermaid|ascii|flowchart)?\s*$/gm, '')
     .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/gm, '')
-    .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•]\s+|\d+[.)]\s+)/gm, '')
+    .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•▪◦‣●]\s+|\d+[.)]\s+)/gm, '')
     .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`|\$)/g, '')
     .replace(/\s+/g, '');
   return joined.length;
@@ -4083,7 +4405,7 @@ export function restoreTextbookPackageFromFormatFix(
 
   if (origTextLen > 40) {
     const ratio = restoredTextLen / origTextLen;
-    if (ratio < 0.85 || ratio > 1.25) {
+    if (ratio < 0.78 || ratio > 1.35) {
       return buildFallback();
     }
   }

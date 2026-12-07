@@ -216,7 +216,7 @@ export function MemoryPanel({
   ];
 
   return (
-    <div className="doc-scroll flex-1 min-h-0 overflow-y-auto bg-slate-50 dark:bg-slate-950 px-4 sm:px-5 pt-14 pb-5">
+    <div className="doc-scroll flex-1 min-h-0 overflow-y-auto bg-slate-50 dark:bg-slate-950 px-4 sm:px-5 pt-4 pb-5">
       <div className="max-w-4xl mx-auto space-y-4">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">

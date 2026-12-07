@@ -370,7 +370,7 @@ function convertHtmlListToMarkdown(
   images: DocxEmbeddedImage[],
   depth = 0
 ): string {
-  const indent = '  '.repeat(depth);
+  const indent = '    '.repeat(depth);
   const items: string[] = [];
   let cursor = 0;
   let index = 1;

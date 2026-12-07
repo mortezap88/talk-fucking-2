@@ -189,7 +189,13 @@ export function ChatTab({
   const morphPhaseRef = useRef<FerroMorphPhase>('idle');
   morphPhaseRef.current = morphPhase;
   const idleBoxHeightRef = useRef(42);
+  const [adaptiveOrbSize, setAdaptiveOrbSize] = useState(136);
   const isComposerMorphing = isVoiceActive || morphPhase !== 'idle';
+
+  const computeAdaptiveOrbSize = (stageEl: HTMLElement | null) => {
+    const cw = Math.max(240, stageEl?.clientWidth || 640);
+    return Math.round(Math.max(100, Math.min(152, cw * 0.25)));
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -262,7 +268,19 @@ export function ChatTab({
   };
 
   useEffect(() => {
+    const stageEl = composerStageRef.current;
+    if (stageEl) {
+      setAdaptiveOrbSize(computeAdaptiveOrbSize(stageEl));
+    }
+    const ro =
+      typeof ResizeObserver !== 'undefined' && stageEl
+        ? new ResizeObserver(() => {
+            setAdaptiveOrbSize(computeAdaptiveOrbSize(stageEl));
+          })
+        : null;
+    if (stageEl && ro) ro.observe(stageEl);
     return () => {
+      ro?.disconnect();
       clearMorphTimers();
     };
   }, []);
@@ -303,12 +321,14 @@ export function ChatTab({
     morphRafRef.current = window.requestAnimationFrame(() => {
       morphRafRef.current = window.requestAnimationFrame(() => {
         morphRafRef.current = null;
+        const orbSize = computeAdaptiveOrbSize(composerStageRef.current);
+        setAdaptiveOrbSize(orbSize);
         setMorphBoxStyle({
-          width: '136px',
-          maxWidth: '136px',
-          height: '136px',
-          minHeight: '136px',
-          borderRadius: '68px',
+          width: `${orbSize}px`,
+          maxWidth: `${orbSize}px`,
+          height: `${orbSize}px`,
+          minHeight: `${orbSize}px`,
+          borderRadius: `${orbSize * 0.5}px`,
         });
       });
     });
@@ -2000,7 +2020,10 @@ export function ChatTab({
           <div ref={composerStageRef} className="w-full flex flex-col items-center">
             <form
               ref={composerFormRef}
-              style={morphBoxStyle}
+              style={{
+                ...({ '--ferro-orb-size': `${adaptiveOrbSize}px` } as CSSProperties),
+                ...morphBoxStyle,
+              }}
               onSubmit={(e) => {
                 e.preventDefault();
                 void submitMessage();
@@ -2245,7 +2268,7 @@ export function ChatTab({
                           ? 'Checking internet connection…'
                           : 'Start live voice mode'
                       }
-                      className="relative z-[2] w-[30px] h-[30px] mb-[1px] rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-emerald-600 dark:hover:text-emerald-400 inline-flex items-center justify-center shrink-0 transition-all duration-200 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-sky-600 cursor-pointer"
+                      className="relative z-[2] w-[30px] h-[30px] mb-[1px] rounded-lg border border-transparent bg-transparent text-[#64748b] dark:text-slate-400 hover:bg-[#f1f5f9] dark:hover:bg-slate-800 hover:text-sky-600 dark:hover:text-sky-400 inline-flex items-center justify-center shrink-0 transition-all duration-200 active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-sky-600 cursor-pointer"
                     >
                       {isCheckingInternet ? (
                         <Loader2 className="w-4 h-4 animate-spin" />

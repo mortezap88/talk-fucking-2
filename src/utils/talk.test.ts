@@ -156,6 +156,7 @@ import {
   serializeTextbookPackageForFormatFix,
   splitTextBlockAtOffset,
   unifySplitMarkdownCallouts,
+  unwrapSoftWrappedMarkdownLines,
   updateFigureBlockLayout,
 } from './textbookLayout';
 import { toGeminiThinkingLevel } from '../../server/gemini';
@@ -168,6 +169,20 @@ import {
   stepRedo,
   stepUndo,
 } from './undoHistory';
+import {
+  applyDocBackspace,
+  applyDocEnter,
+  applyDocFormatCommand,
+  applyDocTab,
+  blocksToDocNodes,
+  buildDocVisualTree,
+  docNodesToBlocks,
+  getCalloutTheme,
+  getHierarchyTierTheme,
+  insertPastedTextIntoDoc,
+  serializeDocRangeToPlainText,
+  type TextbookDocLineNode,
+} from './textbookDoc';
 
 test('parseQaSuggestions extracts English numbered Q&A pairs', () => {
   const reply = `Here are two practice questions:
@@ -2514,12 +2529,12 @@ test('diagramLayout detects Unicode/ASCII box diagrams, trees, fenced diagram la
 
 test('hyphenated section headings and multiline textbook pastes preserve structure, indentation, and newlines', () => {
   assert.deepEqual(splitHeadingLabelAndTitle('۱-۱. ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود'), {
-    label: '۱-۱',
+    label: '۱.۱',
     title: 'ماهیت الکتریسیته؛ همه‌چیز از حرکت بارها شروع می‌شود',
     tierHint: 2,
   });
   assert.deepEqual(splitHeadingLabelAndTitle('1-2. Four Golden Concepts'), {
-    label: '1-2',
+    label: '1.2',
     title: 'Four Golden Concepts',
     tierHint: 2,
   });
@@ -3165,7 +3180,497 @@ test('STT always uses gemini-3.5-flash-lite with ThinkingLevel.LOW and no model 
   assert.ok(reqWithPrior.contents.parts[1].text?.includes('Previously discussed Krebs cycle.'));
 });
 
+test('textbookDoc keeps connected text, formats/unformats via context menu, enumerates EN/FA lists, and builds unified 2px hierarchy tree', () => {
+  let seq = 0;
+  const makeId = () => `td_${++seq}`;
 
+  // 1) Blocks <-> unified docNodes round-trip keeps contiguous prose connected cleanly around figures
+  const loadedBlocks = [
+    { id: 'b1', type: 'text' as const, pageNumber: 1, content: '# Chapter 1\nIntro line 1\nIntro line 2' },
+    { id: 'f1', type: 'figure' as const, pageNumber: 1, figureId: 'fig1', caption: 'Heart valve' },
+    { id: 'b2', type: 'text' as const, pageNumber: 1, content: '## Section 1.1\n1. First step\n    الف. زیرمجموعه اول\n    ب. زیرمجموعه دوم' },
+  ];
+
+  const nodes = blocksToDocNodes(loadedBlocks, makeId);
+  assert.equal(nodes.length, 8);
+  assert.equal((nodes[0] as TextbookDocLineNode).style, 'h1');
+  assert.equal((nodes[1] as TextbookDocLineNode).style, 'normal');
+  assert.equal((nodes[2] as TextbookDocLineNode).style, 'normal');
+  assert.equal(nodes[3].kind, 'figure');
+  assert.equal((nodes[4] as TextbookDocLineNode).style, 'h2');
+  assert.equal((nodes[5] as TextbookDocLineNode).style, 'num');
+  assert.equal((nodes[6] as TextbookDocLineNode).style, 'alpha_fa');
+  assert.equal((nodes[6] as TextbookDocLineNode).indent, 1);
+
+  const reserialized = docNodesToBlocks(nodes, makeId);
+  // 2 contiguous text runs separated by 1 figure -> compact block count
+  assert.equal(reserialized.length, 3);
+  assert.equal(reserialized[1].type, 'figure');
+
+  // 2) Paste inserts multi-line text cleanly as connected lines (not separate boxes)
+  let work = blocksToDocNodes(
+    [{ id: 'p0', type: 'text' as const, pageNumber: 0, content: 'Start ' }],
+    makeId
+  );
+  const pasted = insertPastedTextIntoDoc(
+    work,
+    { startLineIdx: 0, startOffset: 6, endLineIdx: 0, endOffset: 6 },
+    'line one\nline two\nline three',
+    makeId
+  );
+  assert.equal(pasted.nodes.length, 3);
+  assert.equal((pasted.nodes[0] as TextbookDocLineNode).text, 'Start line one');
+  assert.equal((pasted.nodes[1] as TextbookDocLineNode).text, 'line two');
+  assert.equal((pasted.nodes[2] as TextbookDocLineNode).text, 'line three');
+
+  // 3) Context menu: format phrase out of mid-line prose -> Main Title, format lines -> Persian & English letters, and clear back to Normal text
+  const subFormatted = applyDocFormatCommand(
+    [{ kind: 'line', id: 'l0', style: 'normal', indent: 0, text: 'In biology Photosynthesis powers plants.' }],
+    { startLineIdx: 0, startOffset: 11, endLineIdx: 0, endOffset: 25 },
+    'h1',
+    makeId
+  );
+  assert.equal(subFormatted.nodes.length, 3);
+  assert.equal((subFormatted.nodes[0] as TextbookDocLineNode).text, 'In biology');
+  assert.equal((subFormatted.nodes[1] as TextbookDocLineNode).style, 'h1');
+  assert.equal((subFormatted.nodes[1] as TextbookDocLineNode).text, 'Photosynthesis');
+  assert.equal((subFormatted.nodes[2] as TextbookDocLineNode).text, 'powers plants.');
+
+  // Unformat heading back to normal ("untitled / clear")
+  const clearedTitle = applyDocFormatCommand(
+    subFormatted.nodes,
+    { startLineIdx: 1, startOffset: 0, endLineIdx: 1, endOffset: 4 },
+    'normal',
+    makeId
+  );
+  assert.equal((clearedTitle.nodes[1] as TextbookDocLineNode).style, 'normal');
+
+  // 4) Sequential numbering, Persian Alef/Be/Jim on Enter, Tab indentation, Backspace unformat
+  const listStart = applyDocFormatCommand(
+    [
+      { kind: 'line', id: 'a1', style: 'normal', indent: 0, text: 'مورد اول' },
+      { kind: 'line', id: 'a2', style: 'normal', indent: 0, text: 'مورد دوم' },
+    ],
+    { startLineIdx: 0, startOffset: 0, endLineIdx: 1, endOffset: 8 },
+    'alpha_fa',
+    makeId
+  );
+  assert.equal((listStart.nodes[0] as TextbookDocLineNode).marker, 'الف.');
+  assert.equal((listStart.nodes[1] as TextbookDocLineNode).marker, 'ب.');
+
+  const entered = applyDocEnter(
+    listStart.nodes,
+    { startLineIdx: 1, startOffset: 8, endLineIdx: 1, endOffset: 8 },
+    makeId
+  );
+  assert.equal(entered.nodes.length, 3);
+  assert.equal((entered.nodes[2] as TextbookDocLineNode).marker, 'ج.');
+
+  // Double-Enter on empty item exits list cleanly
+  const exited = applyDocEnter(
+    entered.nodes,
+    { startLineIdx: 2, startOffset: 0, endLineIdx: 2, endOffset: 0 },
+    makeId
+  );
+  assert.equal((exited.nodes[2] as TextbookDocLineNode).style, 'normal');
+
+  // Whole-doc plain text copy (Ctrl+A -> Ctrl+C) preserves markers & clean lines across titles and lists
+  const copiedAll = serializeDocRangeToPlainText(listStart.nodes, {
+    startLineIdx: 0,
+    startOffset: 0,
+    endLineIdx: 1,
+    endOffset: 8,
+  });
+  assert.equal(copiedAll, 'الف. مورد اول\nب. مورد دوم');
+
+  // 5) Hierarchy tier coloring: h1 = Blue, h2 = Purple, same idea/depth = same color, nested sub-levels = distinct colors
+  assert.equal(getHierarchyTierTheme('h1', 0).tierKey, 'h1-blue');
+  assert.equal(getHierarchyTierTheme('h2', 0).tierKey, 'h2-purple');
+  assert.equal(getHierarchyTierTheme('num', 0).tierKey, 'num-sky');
+  assert.notEqual(
+    getHierarchyTierTheme('num', 0).tierKey,
+    getHierarchyTierTheme('alpha_en', 1).tierKey
+  );
+  assert.equal(
+    getHierarchyTierTheme('alpha_fa', 1).tierKey,
+    getHierarchyTierTheme('alpha_en', 1).tierKey
+  );
+
+  // Visual tree nests nested sub-items beneath numbered parent 1.
+  const nestedNodes = applyDocTab(
+    [
+      { kind: 'line', id: 'n1', style: 'h1', indent: 0, text: 'Chapter' },
+      { kind: 'line', id: 'n2', style: 'h2', indent: 0, text: 'Part' },
+      { kind: 'line', id: 'n3', style: 'num', indent: 0, marker: '1.', text: 'Primary' },
+      { kind: 'line', id: 'n4', style: 'alpha_en', indent: 0, marker: 'a.', text: 'Child' },
+    ],
+    { startLineIdx: 3, startOffset: 0, endLineIdx: 3, endOffset: 5 },
+    false
+  ).nodes;
+
+  const tree = buildDocVisualTree(nestedNodes);
+  assert.equal(tree.length, 1);
+  assert.equal(tree[0].kind, 'group');
+  if (tree[0].kind === 'group') {
+    assert.equal(tree[0].tier.tierKey, 'h1-blue');
+    const sub = tree[0].children[0];
+    assert.equal(sub.kind, 'group');
+    if (sub.kind === 'group') {
+      assert.equal(sub.tier.tierKey, 'h2-purple');
+      const numGroup = sub.children[0];
+      assert.equal(numGroup.kind, 'group');
+      if (numGroup.kind === 'group') {
+        assert.equal(numGroup.tier.tierKey, 'num-sky');
+        assert.equal(numGroup.children.length, 1);
+      }
+    }
+  }
+
+  // Backspace at offset 0 unformats cleanly
+  const unformatted = applyDocBackspace(
+    nestedNodes,
+    { startLineIdx: 2, startOffset: 0, endLineIdx: 2, endOffset: 0 },
+    makeId
+  );
+  assert.ok(unformatted);
+  assert.equal((unformatted.nodes[2] as TextbookDocLineNode).style, 'normal');
+});
+
+test('unwrapSoftWrappedMarkdownLines, unprefixed heading promotion, flat sub-bullet nesting, and [!GOAL] + bold round-trip', () => {
+  let seq = 0;
+  const makeId = () => `fx_${++seq}`;
+
+  // 1) Soft-wrapped mid-sentence lines join cleanly without collapsing real structural breaks or short test lines
+  const softWrapped = [
+    'فصل ۴: شناخت اجزای برد و اصول نقشه‌خوانی',
+    'هدف این فصل: مرز واقعی میان یک «تعویض‌کار» و یک «تعمیرکار متخصص» دقیقاً از همین',
+    'فصل شروع می‌شود. در این فصل، ساختار چندطبقه مادربرد را می‌شکافیم.',
+    '۴-۱. کالبدشکافی مادربرد (PCB): شهر چندطبقه زیر میکروسکوپ',
+    'اجزای ساختاری یک مادربرد موبایل',
+    '1. لایه‌های مسی و عایق (Copper Layers): در دل یک برد که ضخامتی کمتر از یک میلی‌متر دارد.',
+    '2. چاهک‌های ارتباطی یا ویا (Vias): چطور یک خط برق از طبقه اول (رو) به طبقه پنجم می‌رود؟',
+    '- ویای سراسری (Through-hole Via): از روی برد تا پشت برد سوراخ شده است.',
+    '- ویای کور و مدفون (Blind & Buried Via): از روی برد فقط تا یک لایه میانی می‌رود.',
+    '3. لاک محافظ روی برد (Solder Mask) و چاپ راهنما (Silkscreen): همان رنگ سبز، آبی',
+    'یا مشکی روی برد، یک لاک عایق حرارتی و الکتریکی است.',
+  ].join('\n');
+
+  const unwrapped = unwrapSoftWrappedMarkdownLines(softWrapped);
+  assert.ok(
+    unwrapped.includes('دقیقاً از همین فصل شروع می‌شود.'),
+    'Expected soft-wrapped callout lines to join into connected prose'
+  );
+  assert.ok(
+    unwrapped.includes('همان رنگ سبز، آبی یا مشکی روی برد، یک لاک عایق حرارتی و الکتریکی است.'),
+    'Expected soft-wrapped numbered list item to join cleanly'
+  );
+
+  // 2) Unprefixed headings and callouts automatically promote to hierarchical tiers
+  const normalized = normalizeMarkdownHeadingHierarchy(unwrapped);
+  const normLines = normalized.split('\n');
+  assert.equal(normLines[0], '# فصل ۴ — شناخت اجزای برد و اصول نقشه‌خوانی');
+  assert.ok(normLines[1].startsWith('> [!GOAL] هدف این فصل:'));
+  assert.equal(normLines[2], '## ۴.۱ — کالبدشکافی مادربرد (PCB): شهر چندطبقه زیر میکروسکوپ');
+  assert.equal(normLines[3], '### اجزای ساختاری یک مادربرد موبایل');
+
+  // 3) blocksToDocNodes strips [!GOAL], parses inline **bold** cleanly, and auto-nests sub-bullets under 2.
+  const boldAndNormalized = normalized.replace('لایه‌های مسی و عایق', '**لایه‌های مسی و عایق**');
+  const nodes = blocksToDocNodes(
+    [{ id: 'blk1', type: 'text', pageNumber: 0, content: boldAndNormalized }],
+    makeId
+  );
+
+  const lineNodes = nodes.filter((n): n is TextbookDocLineNode => n.kind === 'line');
+  assert.equal(lineNodes[0].style, 'h1');
+  assert.equal(lineNodes[1].style, 'quote');
+  assert.equal(lineNodes[1].boxVariant, 'goal');
+  assert.equal(lineNodes[1].text.includes('[!GOAL]'), false);
+  assert.equal(getCalloutTheme(lineNodes[1].boxVariant).variant, 'goal');
+
+  const num1 = lineNodes.find((l) => l.style === 'num' && l.marker === '1.');
+  assert.ok(num1);
+  assert.equal(num1.text.includes('**'), false);
+  assert.deepEqual(num1.boldRanges, [[0, 'لایه‌های مسی و عایق'.length]]);
+
+  const nestedVias = lineNodes.filter((l) => l.style === 'bullet');
+  assert.equal(nestedVias.length, 2);
+  assert.equal(nestedVias[0].indent, 1);
+  assert.equal(nestedVias[1].indent, 1);
+
+  // Visual tree nests sub-bullets inside parent 2.'s downward rail and groups callout lines cleanly
+  const visual = buildDocVisualTree(nodes);
+  assert.equal(visual.length, 1);
+  assert.equal(visual[0].kind, 'group'); // h1 group
+  if (visual[0].kind === 'group') {
+    const goalCallout = visual[0].children.find((c) => c.kind === 'callout');
+    assert.ok(goalCallout);
+    if (goalCallout?.kind === 'callout') {
+      assert.equal(goalCallout.boxVariant, 'goal');
+    }
+  }
+
+  // Re-serialization preserves both [!GOAL] and **bold** and 4-space nested bullets
+  const serializedBack = docNodesToBlocks(nodes, makeId)[0]?.content || '';
+  assert.ok(serializedBack.includes('> [!GOAL] '));
+  assert.ok(serializedBack.includes('**لایه‌های مسی و عایق**'));
+  assert.ok(serializedBack.includes('    - ویای سراسری'));
+});
+
+test('uniform layer headings (لایه ۱/۲/۳), dotted 3.3 sections, prose-bridged nested bullets, الف/ب scope, and Markdown tables/escapes', () => {
+  let seq = 0;
+  const makeId = () => `fx2_${++seq}`;
+
+  const rawDoc = [
+    '۳-۳. پروتکل عیب‌یابی',
+    'لایه ۱: پوسته بیرونی و اسکلت میانی (Chassis & Housing)',
+    '- فریم یا شاسی میانی (Mid-frame): ستون فقرات گوشی است.',
+    'لایه ۲: چسب‌ها، فوم‌ها و سیستم آب‌بندی (Adhesives & Sealing)',
+    'برخلاف گوشی‌های قدیمی، گوشی‌های مدرن به مهندسی چسب متکی هستند:',
+    '- چسب‌های پیرامونی ضدآب',
+    'لایه ۳: ماژول‌های جداشونده و رابط‌ها (Modular Assemblies)',
+    'بخش‌هایی که مستقیماً به بدنه وصل می‌شوند:',
+    '- ماژول نمایشگر',
+    'یک باز کردنِ تمیز، چهار مرحله قانونمند دارد:',
+    '1. چک‌لیست پیش از اولین ابزار (Pre-Teardown)',
+    '- تست اولیه: پیش از باز کردن تست کنید.',
+    '- خارج کردن خشاب سیم‌کارت: این قانون شماره صفر است.',
+    'در گوشی‌های ورود از پشت یا فریم‌باز، اگر فراموش کنید خشاب گیر می‌کند.',
+    '2. بررسی اتصالات داخلی',
+    '',
+    '| معیار مقایسه | فلسفه طراحی اپل | فلسفه طراحی اندروید |',
+    '| :--- | :--- | :--- |',
+    '| **ساختار پیچ‌ها** | تفاوت زیاد در طول پیچ‌ها (خطر آسیب پیچ بلند\\!) | طول‌های یکسان‌تر |',
+    '',
+    'الف. مورد مستقل اول',
+    'ب. مورد مستقل دوم',
+  ].join('\n');
+
+  const normalized = normalizeMarkdownHeadingHierarchy(rawDoc);
+  const normLines = normalized.split('\n');
+
+  // Dotted section numbering instead of hyphenated ۳-۳
+  assert.equal(normLines[0], '## ۳.۳ — پروتکل عیب‌یابی');
+  // ALL parallel لایه ۱ / لایه ۲ / لایه ۳ consistently promote to ###
+  assert.ok(normLines.includes('### لایه ۱ — پوسته بیرونی و اسکلت میانی (Chassis & Housing)'));
+  assert.ok(normLines.includes('### لایه ۲ — چسب‌ها، فوم‌ها و سیستم آب‌بندی (Adhesives & Sealing)'));
+  assert.ok(normLines.includes('### لایه ۳ — ماژول‌های جداشونده و رابط‌ها (Modular Assemblies)'));
+
+  const nodes = blocksToDocNodes(
+    [{ id: 'b_all', type: 'text', pageNumber: 0, content: normalized }],
+    makeId
+  );
+  const lines = nodes.filter((n): n is TextbookDocLineNode => n.kind === 'line');
+
+  // Verify لایه ۱, لایه ۲, لایه ۳ are all identical style 'h3'
+  const layerHeadings = lines.filter((l) => l.text.startsWith('لایه '));
+  assert.equal(layerHeadings.length, 3);
+  assert.ok(layerHeadings.every((l) => l.style === 'h3'));
+
+  // Bullets AND intervening explanatory prose between `1.` and `2.` nest inside `1.`
+  const testInitial = lines.find((l) => l.text.startsWith('تست اولیه'));
+  const simTray = lines.find((l) => l.text.startsWith('خارج کردن خشاب'));
+  const interpNote = lines.find((l) => l.text.startsWith('در گوشی‌های ورود از پشت'));
+  const step2 = lines.find((l) => l.style === 'num' && l.text.startsWith('بررسی اتصالات داخلی'));
+  assert.equal(testInitial?.indent, 1);
+  assert.equal(simTray?.indent, 1);
+  assert.equal(interpNote?.indent, 1);
+  assert.equal(step2?.indent, 0);
+
+  // Stray root-level الف/ب without enclosing parent number convert to numbered items
+  const rootAlpha1 = lines.find((l) => l.text === 'مورد مستقل اول');
+  const rootAlpha2 = lines.find((l) => l.text === 'مورد مستقل دوم');
+  assert.equal(rootAlpha1?.style, 'num');
+  assert.equal(rootAlpha2?.style, 'num');
+
+  // Visual tree groups Markdown table cleanly without raw `| :--- |` dashes & unescapes `\!`
+  const visualTree = buildDocVisualTree(nodes);
+  const findTable = (items: typeof visualTree): Extract<(typeof visualTree)[number], { kind: 'table' }> | null => {
+    for (const item of items) {
+      if (item.kind === 'table') return item;
+      if (item.kind === 'group') {
+        const inner = findTable(item.children);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  };
+  const tableNode = findTable(visualTree);
+  assert.ok(tableNode, 'Expected Markdown table to group cleanly into visual table node');
+  assert.equal(tableNode.headers.length, 3);
+  assert.equal(tableNode.headers[0].text, 'معیار مقایسه');
+  assert.equal(tableNode.rows.length, 1);
+  assert.equal(tableNode.rows[0].cells[0].text, 'ساختار پیچ‌ها');
+  assert.deepEqual(tableNode.rows[0].cells[0].boldRanges, [[0, 'ساختار پیچ‌ها'.length]]);
+  assert.ok(tableNode.rows[0].cells[1].text.includes('پیچ بلند!)'));
+  assert.equal(tableNode.rows[0].cells[1].text.includes('\\!'), false);
+
+  // Plain-text whole-doc copy omits raw separator dashes and formats table rows tab-separated
+  const plainCopy = serializeDocRangeToPlainText(nodes);
+  assert.equal(plainCopy.includes(':---'), false);
+  assert.ok(plainCopy.includes('معیار مقایسه\tفلسفه طراحی اپل\tفلسفه طراحی اندروید'));
+});
+
+test('mid-parenthesis unwrapping, parenthetical non-heading guard, unified [!GOAL] box, and nested prose/colon/alpha_fa hierarchy under numbers', () => {
+  let seq = 0;
+  const makeId = () => `fx3_${++seq}`;
+
+  const rawDoc = [
+    '# فصل ۳ — کالبدشکافی گوشی و اصول مونتاژ',
+    '',
+    '> [!GOAL] هدف این فصل: آشنایی با ساختار مکانیکی گوشی و ابزارهای صحیح باز و بسته کردن.',
+    '',
+    'در این فصل یاد می‌گیرید چطور بدون آسیب به فلت‌ها و شاسی، گوشی را باز کنید و مجدداً ببندید.',
+    '',
+    '## ۳.۱ — مراحل ایمن باز کردن گوشی',
+    '- تست حسی دکمه‌های پاور و ولوم (آیا صدای کلیک نرم و طبیعی دارند یا زیر قاب',
+    'گیر کرده‌اند؟)',
+    '- کاردک پلاستیکی را با زاویه کم (تقریباً موازی با سطح گوشی، زیر ۱۵ درجه)',
+    'و با سرعت یکنواخت و آرام بکشید.',
+    '',
+    '1. نمایشگر و شاسی',
+    '- بررسی نشتی نور در لبه‌ها',
+    '2. برد فرعی پایین و فلت رابط',
+    'بسیاری از گوشی‌های مدرن به دلیل باریک بودن از یک برد فرعی در پایین استفاده می‌کنند.',
+    '3. ماژول دوربین و شیشه محافظ لنز',
+    'عدسی دوربین و سطح سنسور داخل آن دارای پوشش‌های نوری فوق‌حساسی هستند.',
+    '• خط‌قرمز مطلق: هرگز به لنز برهنه دوربین دست نزنید.',
+    '4. هنر مونتاژ و بستن نهایی',
+    'تعمیر وقتی تمام می‌شود که مشتری نفهمد گوشی قبلاً باز شده است:',
+    '• تمام بقایای چسب قبلی باید کاملاً پاک شود.',
+    '• کلیه محافظ‌های فلزی و تمام پیچ‌ها در جای دقیق خود بسته شوند.',
+    '',
+    '## ۳.۲ — جمع‌بندی و پرسش‌ها',
+    '4. چرا در گوشی‌های امروزی، پاره کردن فلت سنسور تشخیص چهره مشکل را حل نمی‌کند؟',
+    '(مفهوم جفت‌سازی قطعات)',
+    '5. پنل تولید تصویر (LCD یا OLED) + فلت تصویر و آی‌سی درایور:',
+    'الف. تعویض کامل ماژول در برابر تعویض گلس روی صفحه',
+    'ب. فلسفه «تعویض کامل ماژول» در برابر «بازسازی نمایشگر (گلس‌زدایی)»',
+    'وقتی گوشی مشتری زمین می‌خورد و شیشه روی صفحه عنکبوتی می‌شود، اگر پنل سالم باشد فقط گلس تعویض می‌شود.',
+    '',
+    'مثل همیشه، اگر درباره هر بخش از فصل سوم سؤال یا نکته‌ای دارید بپرسید.',
+  ].join('\n');
+
+  const normalized = normalizeMarkdownHeadingHierarchy(rawDoc);
+
+  // 1) Mid-parenthesis and closing-paren mid-sentence wraps join cleanly and NEVER become ###
+  assert.ok(
+    normalized.includes('(آیا صدای کلیک نرم و طبیعی دارند یا زیر قاب گیر کرده‌اند؟)')
+  );
+  assert.equal(normalized.includes('### گیر کرده‌اند'), false);
+  assert.ok(
+    normalized.includes('(تقریباً موازی با سطح گوشی، زیر ۱۵ درجه) و با سرعت یکنواخت و آرام بکشید.')
+  );
+
+  // 2) Parenthetical note never promotes to ###
+  assert.equal(normalized.includes('### (مفهوم جفت‌سازی قطعات)'), false);
+
+  const nodes = blocksToDocNodes(
+    [{ id: 'b_reg', type: 'text', pageNumber: 0, content: normalized }],
+    makeId
+  );
+  const lines = nodes.filter((n): n is TextbookDocLineNode => n.kind === 'line');
+
+  // 3) Both paragraphs of [!GOAL] stay inside ONE unified goal callout card
+  const goalQuotes = lines.filter((l) => l.style === 'quote' && l.boxVariant === 'goal');
+  assert.ok(
+    goalQuotes.some((l) => l.text.includes('آشنایی با ساختار مکانیکی گوشی')) &&
+      goalQuotes.some((l) => l.text.includes('در این فصل یاد می‌گیرید چطور بدون آسیب')),
+    'Expected multi-paragraph chapter goal to remain unified inside one [!GOAL] card'
+  );
+
+  // 4) All child prose, colon lead-ins, final-step bullets, and parenthetical hints nest under parent numbers
+  const subBoardProse = lines.find((l) => l.text.startsWith('بسیاری از گوشی‌های مدرن'));
+  const cameraProse = lines.find((l) => l.text.startsWith('عدسی دوربین و سطح سنسور'));
+  const cameraBullet = lines.find((l) => l.text.startsWith('خط‌قرمز مطلق'));
+  const finalColonIntro = lines.find((l) => l.text.startsWith('تعمیر وقتی تمام می‌شود'));
+  const finalBullet1 = lines.find((l) => l.text.startsWith('تمام بقایای چسب قبلی'));
+  const pairingHint = lines.find((l) => l.text === '(مفهوم جفت‌سازی قطعات)');
+  const alphaSub1 = lines.find((l) => l.text.startsWith('تعویض کامل ماژول'));
+  const alphaSub2 = lines.find((l) => l.text.startsWith('فلسفه «تعویض کامل ماژول»'));
+  const alphaProse = lines.find((l) => l.text.startsWith('وقتی گوشی مشتری زمین می‌خورد'));
+  const closingOutro = lines.find((l) => l.text.startsWith('مثل همیشه، اگر درباره هر بخش'));
+
+  assert.equal(subBoardProse?.indent, 1);
+  assert.equal(cameraProse?.indent, 1);
+  assert.equal(cameraBullet?.indent, 1);
+  assert.equal(finalColonIntro?.indent, 1);
+  assert.equal(finalBullet1?.indent, 1);
+  assert.equal(pairingHint?.style, 'normal');
+  assert.equal(pairingHint?.indent, 1);
+  assert.equal(alphaSub1?.style, 'alpha_fa');
+  assert.equal(alphaSub1?.marker, 'الف.');
+  assert.equal(alphaSub1?.indent, 1);
+  assert.equal(alphaSub2?.style, 'alpha_fa');
+  assert.equal(alphaSub2?.marker, 'ب.');
+  assert.equal(alphaSub2?.indent, 1);
+  assert.ok((alphaProse?.indent ?? 0) >= 1, 'Prose under ب. must stay nested inside parent rail');
+  assert.equal(closingOutro?.indent, 0, 'Chapter closing remark must remain at root indent 0');
+
+  // 5) Visual tree builds 1 unified goal callout (not split into quote + loose text)
+  const tree = buildDocVisualTree(nodes);
+  assert.equal(tree.length, 1);
+  if (tree[0].kind === 'group') {
+    const goalCallouts = tree[0].children.filter(
+      (c) => c.kind === 'callout' && c.boxVariant === 'goal'
+    );
+    assert.equal(goalCallouts.length, 1);
+  }
+
+  // 6) Unprefixed multi-paragraph goal intro also unifies completely inside one [!GOAL] box
+  const unprefixedGoalDoc = [
+    'فصل ۴: شناخت اجزای برد',
+    '',
+    'هدف این فصل: مرز واقعی میان یک تعویض‌کار و یک تعمیرکار متخصص از همین فصل شروع می‌شود.',
+    '',
+    'در این فصل ساختار چندطبقه مادربرد را گام‌به‌گام بررسی می‌کنیم.',
+    '',
+    '۴-۱. کالبدشکافی مادربرد',
+  ].join('\n');
+  const normUnprefixed = normalizeMarkdownHeadingHierarchy(unprefixedGoalDoc);
+  const unprefixedNodes = blocksToDocNodes(
+    [{ id: 'b_ug', type: 'text', pageNumber: 0, content: normUnprefixed }],
+    makeId
+  );
+  const unprefixedTree = buildDocVisualTree(unprefixedNodes);
+  assert.equal(unprefixedTree.length, 1);
+  if (unprefixedTree[0].kind === 'group') {
+    const ugCallouts = unprefixedTree[0].children.filter(
+      (c) => c.kind === 'callout' && c.boxVariant === 'goal'
+    );
+    assert.equal(ugCallouts.length, 1);
+    if (ugCallouts[0]?.kind === 'callout') {
+      assert.ok(ugCallouts[0].lines.some((l) => l.node.text.includes('مرز واقعی میان یک تعویض‌کار')));
+      assert.ok(ugCallouts[0].lines.some((l) => l.node.text.includes('در این فصل ساختار چندطبقه')));
+    }
+  }
+
+  // 7) Orphan ب. items WITHOUT any preceding الف. never render as `[ب]`
+  const orphanBaDoc = [
+    '4. صفحه را به آرامی بلند کنید تا به پشت صفحه برسید.',
+    '    ب. مورد تکی داخل شماره بدون الف',
+    'ب. مقایسه نظم مهندسی و ساختار داخلی دو اکوسیستم',
+    '',
+    '| معیار | اپل | اندروید |',
+    '| :--- | :--- | :--- |',
+    '| پیچ | دقیق | ساده |',
+  ].join('\n');
+  const orphanNodes = blocksToDocNodes(
+    [{ id: 'b_ob', type: 'text', pageNumber: 0, content: orphanBaDoc }],
+    makeId
+  );
+  const orphanLines = orphanNodes.filter((n): n is TextbookDocLineNode => n.kind === 'line');
+  assert.equal(
+    orphanLines.some((l) => l.style === 'alpha_fa'),
+    false,
+    'Expected no alpha_fa (ب) items when no الف starts the sub-list'
+  );
+  const innerOrphan = orphanLines.find((l) => l.text.startsWith('مورد تکی داخل شماره'));
+  const outerOrphan = orphanLines.find((l) => l.text.startsWith('مقایسه نظم مهندسی'));
+  assert.equal(innerOrphan?.style, 'bullet');
+  assert.equal(innerOrphan?.indent, 1);
+  assert.equal(outerOrphan?.style, 'bullet');
+  assert.equal(outerOrphan?.indent, 0);
+});
 
 
 

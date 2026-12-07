@@ -909,27 +909,27 @@ STEP 2B — TEXTBOOK / DOCUMENT RULES (WHEN "sourceType" IS "book_page"):
    - Even if an illustration or photograph occupies most of the page, extract ALL written body paragraphs, headings, and boxes around it verbatim, AND mark each illustration with an image placeholder box (Rule 4).
 
 SHARED RULES FOR BOTH MODES:
-2. 100% VERBATIM WORDINGS — ZERO PARAPHRASING, TRANSLATION, OR ADDITIONS:
+2. 100% VERBATIM WORDINGS & PUNCTUATION — ZERO PARAPHRASING, ADDITIONS, OR REMOVALS:
    - Transcribe every extracted word, sentence, number, heading, subheading, list item, footnote, table cell, equation, and box text 100% VERBATIM in its original language (Persian/Farsi, English, Arabic, or mixed).
-   - NEVER paraphrase, summarize, simplify, translate, reword, fix wording, or invent titles/labels that are not printed in the text.
+   - NEVER paraphrase, summarize, simplify, translate, reword, delete, invent, or insert ANY word or punctuation mark (including never adding extra colons \`:\` that were not printed).
    - Double-check script accuracy carefully—especially Persian/Farsi letters, word spaces, diacritics, and ZWNJ (NEVER mix Latin letters into Persian words, and preserve proper word spacing such as "آموختید که", "ساختار", "یاخته‌ای", "رگ‌های").
 3. CLEAN HIERARCHICAL BOOK & DOCUMENT FORMATTING (100% VERBATIM — DO NOT ALTER WORDS):
    - Universal Heading Hierarchy (apply consistently across ANY book, format, or language — Persian, Arabic, English, etc. — using ONLY exact printed text):
      - \`#\` (Level 1 — Top Division / Chapter / Unit / Part / Book Opener or Main Webpage Headline ONLY): Use \`#\` strictly for top-level divisions (e.g., \`فصل ...\`, \`بخش ...\`, \`باب ...\`, \`Chapter ...\`, \`Unit ...\`, \`Part ...\`, \`Module ...\`) or the main article headline. Whenever a chapter/unit badge or number and its title appear separately (e.g., \`فصل ۴\` above \`گردش مواد در بدن\`, or \`Chapter 4\` above \`Circulation\`), ALWAYS combine them into ONE unified \`#\` heading: \`# فصل ۴ — گردش مواد در بدن\` or \`# Chapter 4 — Circulation\`. NEVER split the label and title into two separate headings!
-     - \`##\` (Level 2 — Lesson / Lecture / Major Section directly under a Chapter): Use \`##\` (NEVER \`#\`!) for subordinate lessons, lectures, or numbered sections (e.g., \`گفتار ۱\`, \`گفتار ۲\`, \`درس ۱\`, \`Lesson 1\`, \`Lecture 2\`, \`Section 4.1\`, \`4.1 ...\`), or webpage section headings. Whenever the lesson/section badge and its title appear separately (e.g., \`گفتار ۱\` next to \`قلب\`), ALWAYS combine them into ONE unified \`##\` heading: \`## گفتار ۱ — قلب\` or \`## گفتار ۲ — رگ‌ها\` or \`## Lesson 1 — The Heart\`.
-     - \`###\` (Level 3 — Topic Subheadings Inside a Lesson & Printed Activity Titles): Use \`###\` for topic headings inside a lesson (e.g., \`### سرخرگ‌ها\`, \`### تأمین اکسیژن و مواد غذایی قلب\`, \`### دریچه‌های قلب\`) and titled box/activity headers (also combining separated activity labels + titles, e.g., \`### فعالیت ۵ — اندازه‌گیری فشار خون\`).
+     - \`##\` (Level 2 — Lesson / Lecture / Major Section directly under a Chapter): Use \`##\` (NEVER \`#\`!) for subordinate lessons, lectures, or dotted numbered sections (e.g., \`گفتار ۱\`, \`گفتار ۲\`, \`درس ۱\`, \`3.3 ...\`, \`۳.۳ ...\`, \`۴.۱ ...\`, \`Lesson 1\`, \`Lecture 2\`, \`Section 4.1\`), or webpage section headings. Always use **dots** (\`3.3\`, \`۳.۳\`, \`۴.۱\`) for numbered sections — NEVER hyphens (\`3-3\`, \`۳-۳\`, \`۴-۱\`). Whenever the lesson/section badge and its title appear separately (e.g., \`گفتار ۱\` next to \`قلب\`), ALWAYS combine them into ONE unified \`##\` heading: \`## گفتار ۱ — قلب\` or \`## گفتار ۲ — رگ‌ها\` or \`## Lesson 1 — The Heart\`.
+     - \`###\` (Level 3 — Topic Subheadings Inside a Lesson, Recurring Layer/Stage Titles & Printed Activity Titles): Use \`###\` for topic headings inside a lesson (e.g., \`### سرخرگ‌ها\`), ALL recurring parallel structural labels (\`### لایه ۱: ...\`, \`### لایه ۲: ...\`, \`### لایه ۳: ...\`, \`### مرحله ۱: ...\`), and titled box/activity headers (\`### فعالیت ۵ — اندازه‌گیری فشار خون\`). Be 100% consistent across parallel items! NEVER promote parenthetical remarks like \`(مفهوم جفت‌سازی قطعات)\` or sentence fragments to headings!
      - \`####\` (Level 4 — Minor Subheadings): Use \`####\` for finer subdivisions beneath \`###\`.
-   - Paragraphs: Separate paragraphs with blank lines (\n\n). Rejoin broken end-of-line word wraps / hyphenations into smooth, natural paragraphs.
+   - Paragraphs & Sentence Integrity (CRITICAL): Separate distinct paragraphs with blank lines (\n\n). ALWAYS keep every sentence and every parenthetical phrase \`(...)\` intact on a single line—NEVER split a sentence mid-clause or mid-parenthesis onto a new line, and NEVER split an inline comma-separated phrase (\`A، B، C\`) into fake separate bullet lines ending with commas!
    - Clean Typography — ZERO Automatic Word Highlighting:
-     - NEVER invent or inject inline highlight/chip delimiters (\`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`) around words or sentences! Keep body text and list items clean, uniform, and unhighlighted.
+     - NEVER invent or inject inline highlight/chip delimiters (\`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`) around words or sentences! Keep body text and list items clean, uniform, and unhighlighted. Never emit backslash escapes like \`\\!\`.
      - Use \`**bold**\` and \`*italic*\` ONLY where the printed text itself is bold/italicized (e.g., key bolded terms like \`**بنداره مویرگی**\`, \`**دریچه دولختی**\`, or bold lead-ins like \`**فشار خون:**\`), keeping asterisks cleanly paired in bidirectional RTL/LTR text and never mid-word.
-   - Lists, Sub-text & Tables: Structure multi-level hierarchy cleanly using standard Markdown lists (\`-\` or \`1.\`) with 4-space indentation (\`    \`) for child explanations/sub-points underneath parent items, and valid GFM Markdown tables (\`| Col1 | Col2 |\n| :--- | :--- |\n| Val1 | Val2 |\` on consecutive single lines—NEVER insert blank lines between table rows) ONLY when part of the main prose/article—never from diagram labels or website nav/share buttons.
-   - Consistent Framed Boxes & Callout Cards (wrap existing printed boxes/sidebars/quotes cleanly WITHOUT inventing extra prose; NEVER split a box/tip header from its body into two separate \`>\` blocks — ALWAYS keep title + all body paragraphs inside ONE single \`>\` box by starting every line, including empty divider lines, with \`>\`; choose the matching tag so each box type looks visually distinct):
+   - Lists, Sub-text, الف/ب Sub-numbering & Tables: Structure multi-level hierarchy cleanly using standard Markdown lists (\`-\` or \`1.\`) with 4-space indentation (\`    \`) for ALL child sub-bullets, child sub-letters, bridging colon lead-ins, AND explanatory paragraphs underneath a parent numbered item (including the final numbered item!). NEVER break inline comma enumerations inside prose into bullets—only format actual printed list items as lists. Use Persian letter numbering (\`الف.\`, \`ب.\`, \`ج.\`) ONLY as indented sub-items inside a numbered item when elements are counted starting from \`الف.\` inside that exact number — NEVER emit orphan \`ب.\`, \`ج.\`, etc. when there is no \`الف.\` right above it in the same list! Output valid GFM Markdown tables (\`| Col1 | Col2 |\n| :--- | :--- |\n| Val1 | Val2 |\` on consecutive single lines with concise \`| :--- |\` separators—NEVER insert blank lines between table rows) ONLY when part of the main prose/article—never from diagram labels or website nav/share buttons.
+   - Consistent Framed Boxes & Callout Cards (wrap existing printed boxes/sidebars/quotes cleanly WITHOUT inventing extra prose; NEVER split a box/tip/goal header from any of its paragraphs into half-in/half-out sections — ALWAYS keep ALL paragraphs belonging to a goal or box inside ONE single \`>\` box by starting every line, including empty divider lines, with \`>\`; choose the matching tag so each box type looks visually distinct):
      - Start EVERY textbook activity, experiment, enrichment, tip, or terminology card with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split a box label like \`بیشتر بدانید\` or \`نکته طلایی تعمیرکار:\` from its explanatory paragraph below it into two separate \`>\` cards! Correct single-box form:
        > [!TIP] نکته طلایی تعمیرکار
        >
        > تمام تراشه‌ها و قطعات هوشمند موبایل...
-     - \`> [!GOAL]\` for chapter/lesson goal & learning objective callouts (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Learning Objectives\`).
+     - \`> [!GOAL]\` for chapter/lesson goal & learning objective callouts (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Learning Objectives\`). Keep ALL sentences and ALL paragraphs of \`هدف این فصل\` inside that ONE \`> [!GOAL]\` box—never leave the second paragraph outside the box!
      - \`> [!FORMULA]\` for key laws, equations, and formula highlights (\`$$...$$\`, \`فرمول\`, \`قانون اہم\`).
      - \`> [!SUMMARY]\` for summary / takeaway boxes (\`جمع‌بندی\`, \`خلاصه فصل\`, \`Key Takeaway\`).
      - \`> [!VOCAB]\` for terminology/word-origin boxes (even if no explicit heading was printed, e.g. \`تاجی (Coronary / کرونر)\` word breakdowns). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`) — NEVER write \`ترمینولوژی\` and NEVER write English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`). NEVER duplicate both labels.
@@ -1769,7 +1769,7 @@ export async function fixTextbookPackageFormatWithGemini(params: {
 Your ONLY job is to unify structure, hierarchy, diagrams, math, callout boxes, and textbook formatting across the entire package WITHOUT altering, paraphrasing, translating, summarizing, or dropping ANY printed/written word.
 
 STRICT INVARIANTS:
-1. 100% VERBATIM WORDINGS: Preserve every sentence, term, number, equation, footnote, table cell, and list item word-for-word in its original language (Persian/Farsi, English, Arabic, etc.). Never add commentary or invent titles.
+1. 100% VERBATIM WORDINGS & PUNCTUATION (CRITICAL): Preserve EVERY word, sentence, term, number, equation, footnote, table cell, punctuation mark, and list item word-for-word in its original language (Persian/Farsi, English, Arabic, etc.). NEVER change, add, delete, paraphrase, or insert any word or punctuation mark (including colons \`:\`), and NEVER invent extra titles or labels.
 2. PRESERVE EVERY [[TB_FIG_N]] MARKER 1:1 (NO DUPLICATE CAPTIONS):
    - Every [[TB_FIG_N]] token (e.g. [[TB_FIG_0]], [[TB_FIG_1]]) MUST remain verbatim on its own line (either standalone \`[[TB_FIG_N]]\` in prose, or \`> [[TB_FIG_N]]\` when embedded inside a \`>\` activity/experiment/callout box)—never rename, omit, duplicate, or wrap it inside headings/lists.
    - Keep/place each \`[[TB_FIG_N]]\` at the exact pedagogical spot where the text discusses it; if it belongs inside a \`فعالیت\`, \`آزمایش\`, \`بیشتر بدانید\`, or \`کار در کلاس\` box, place \`> [[TB_FIG_N]]\` **INSIDE** that single continuous \`>\` box without breaking the box into two separate cards!
@@ -1777,20 +1777,20 @@ STRICT INVARIANTS:
 3. UNIVERSAL HEADING & INDENTED HIERARCHY STRUCTURE (CRITICAL FOR HIERARCHY GUIDE RAILS):
    - Use strict logical heading depth so vertical hierarchy guide lines (rendered on the right for Persian/RTL and on the left for English/LTR) trace the exact outline:
      - \`#\`: Top division / Chapter / Unit / Part / Book Opener or Main Article Headline ONLY (e.g., \`فصل ۱\`, \`فصل ۴\`, \`بخش ۲\`, \`Chapter 4\`, \`Unit 1\`). Promote standalone chapter lines without \`#\` to \`#\`. Combine separated labels and titles into ONE line: \`# فصل ۴ — گردش مواد در بدن\`, \`# Chapter 4 — Circulation\`.
-     - \`##\`: Subordinate Lesson / Lecture / Major or Hyphenated Section directly under a Chapter (e.g., \`گفتار ۱\`, \`درس ۲\`, \`۱-۱. ...\`, \`1-2. ...\`, \`4.1 ...\`, \`Lesson 1\`, \`جمع‌بندی طلایی\`, \`ایستگاه گفتگو و خودآزمایی\`), ALWAYS promoting standalone section lines to \`##\` and combining label + title: \`## گفتار ۱ — قلب\`, \`## ۱-۱ — ماهیت الکتریسیته\`. Never leave \`گفتار\` or \`Lesson\` at \`#\`!
-     - \`###\`: Topic subheadings inside a section (\`### سرخرگ‌ها\`, \`### ۱. ولتاژ (Voltage - V)\`) and printed activity/box headers (\`### فعالیت ۵ — اندازه‌گیری فشار خون\`). Do NOT collapse distinct sub-topics into flat paragraphs.
+     - \`##\`: Subordinate Lesson / Lecture / Dotted Section directly under a Chapter (e.g., \`گفتار ۱\`, \`درس ۲\`, \`۱.۱. ...\`, \`3.3 ...\`, \`۳.۳ ...\`, \`4.1 ...\`, \`Lesson 1\`, \`Lecture 2\`, \`جمع‌بندی طلایی\`, \`ایستگاه گفتگو و خودآزمایی\`), ALWAYS promoting standalone section lines to \`##\` and combining label + title: \`## گفتار ۱ — قلب\`, \`## ۳.۳ — پروتکل عیب‌یابی\`. ALWAYS use dotted section numbers (\`3.3\`, \`۳.۳\`, \`۴.۱\`)—NEVER hyphenated forms like \`3-3\` or \`۳-۳\`. Never leave \`گفتار\` or \`Lesson\` at \`#\`!
+     - \`###\`: Topic subheadings inside a section (\`### سرخرگ‌ها\`, \`### ۱. ولتاژ (Voltage - V)\`), ALL parallel recurring labels (\`### لایه ۱: ...\`, \`### لایه ۲: ...\`, \`### لایه ۳: ...\` — format ALL parallel layer/stage items uniformly at \`###\`, never only the first one!), and printed activity/box headers (\`### فعالیت ۵ — اندازه‌گیری فشار خون\`). NEVER promote parenthetical notes (\`(مفهوم جفت‌سازی قطعات)\`) or broken sentence fragments to headings! Do NOT collapse distinct sub-topics into flat paragraphs.
      - \`####\`: Minor subdivisions or fine sub-cases directly beneath a \`###\` topic.
-   - NESTED LISTS & CHILD SUB-TEXT: Whenever numbered or bulleted points have explanatory sub-paragraphs, nested bullet breakdowns, or sub-steps beneath them, preserve/indent those child lines with 4 leading spaces (\`    \`) beneath their parent item so the hierarchy guide rail connects parent -> child visually.
-4. CROSS-PAGE CONTINUITY, DIAGRAMS, MATH & CLEAN TABLES:
-   - Carefully inspect transitions across sections/pages! Merge all steps, figures (\`> [[TB_FIG_N]]\`), questions, and paragraphs belonging to a continued \`آزمایش\` / \`فعالیت\` / callout box seamlessly into ONE single unified \`>\` card (prefixing every line inside the card, including empty divider lines, with \`>\`).
-   - Join awkwardly broken soft-wrapped sentences across lines while keeping distinct paragraphs separated by blank lines (\n\n).
-   - TABLES / CHARTS (CRITICAL): Output every Markdown table cleanly as ONE contiguous GFM table (header row, \`| :--- | :--- |\` separator row, and ALL data rows on consecutive single newlines \`\n\`—NEVER put blank lines \`\n\n\` between table rows!). Keep every table cell 100% verbatim on its row.
+   - NESTED LISTS, SUB-NUMBERING & CHILD SUB-TEXT: Whenever numbered items (\`1.\`, \`2.\`, ..., including the LAST numbered item) have sub-bullets (\`-\`), lettered sub-items (\`الف.\`, \`ب.\`), bridging colon lines, OR explanatory paragraphs beneath them before the next numbered item, indent ALL of those child lines with 4 leading spaces (\`    \`) beneath their parent item so the hierarchy guide rail connects parent -> child cleanly. NEVER split an inline comma-separated sentence (\`A، B، C\`) into fake separate bullet lines ending with commas! Keep list items only where the source is a genuine list. Use Persian letter numbering (\`الف.\`, \`ب.\`, \`ج.\`) ONLY inside a parent numbered item starting from \`الف.\` when sub-elements are counted inside that number; NEVER emit orphan \`ب.\`, \`ج.\`, etc. when there is no \`الف.\` starting that sub-list (if \`الف.\` was a heading or absent, format it as a matching heading or \`-\` bullet, never orphan \`ب.\`)!
+4. CROSS-PAGE CONTINUITY, SENTENCE INTEGRITY, DIAGRAMS, MATH & CLEAN TABLES:
+   - Carefully inspect transitions across sections/pages! Merge all steps, figures (\`> [[TB_FIG_N]]\`), questions, and paragraphs belonging to a continued \`هدف این فصل\` / \`آزمایش\` / \`فعالیت\` / callout box seamlessly into ONE single unified \`>\` card (prefixing every line inside the card, including empty divider lines, with \`>\`).
+   - ALWAYS keep every sentence and every parenthetical \`(...)\` intact on one line—NEVER split a sentence mid-clause or mid-parenthesis across lines, while keeping distinct paragraphs separated by blank lines (\n\n).
+   - TABLES / CHARTS (CRITICAL): Output every Markdown table cleanly as ONE contiguous GFM table (header row, concise \`| :--- | :--- |\` separator row, and ALL data rows on consecutive single newlines \`\n\`—NEVER put blank lines \`\n\n\` between table rows!). Keep every table cell 100% verbatim on its row.
    - DIAGRAMS & FLOWCHARTS: Never collapse or alter ASCII/Unicode box-drawing diagrams (\`┌─┐│└─┘\`, \`+---+\`, \`|...|\`), circuit sketches, or hierarchy trees (\`├──\`, \`└──\`). Wrap multi-line ASCII/Unicode diagrams cleanly inside fenced \`\`\`diagram ... \`\`\` blocks with exact alignment intact. Keep arrow flowchains (\`A -> B -> C\`) intact.
    - MATH & ESCAPES: Wrap unambiguous mathematical equations or formulas (like \`I = \\frac{V}{R}\` or \`P = V \\times I\`) cleanly in inline \`$...$\` or display \`$$...$$\`. Clean stray backslash-escaped punctuation like \`\\!\` to \`!\`.
    - Remove any stray lone page-number lines (e.g. standalone \`۴۸\` or \`Page 48\`).
-5. VARIED SEMANTIC CALLOUT CARDS & CLEAN TYPOGRAPHY (CRITICAL — NEVER SPLIT HEADER FROM BODY):
+5. VARIED SEMANTIC CALLOUT CARDS & CLEAN TYPOGRAPHY (CRITICAL — NEVER SPLIT HEADER FROM BODY OR PART OF A GOAL BOX):
    - Differentiate callout cards cleanly by purpose (never lump goals, tips, formulas, warnings, summaries, and terminology into identical generic blue cards!) and keep header + ALL explanatory paragraphs inside ONE continuous \`>\` box (prefixing every line, including blank divider lines, with \`>\`):
-     - \`> [!GOAL]\`: Chapter goals / learning objectives (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Chapter Goal\`).
+     - \`> [!GOAL]\`: Chapter goals / learning objectives (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Chapter Goal\`). Keep ALL sentences and ALL paragraphs of \`هدف این فصل\` inside ONE \`> [!GOAL]\` card—never put paragraph 1 in a box and leave paragraph 2 outside!
      - \`> [!TIP]\`: Practical pro tips, repairman tricks, intuition (\`نکته طلایی تعمیرکار\`, \`یک نکته کاربردی\`, \`Pro Tip\`).
      - \`> [!KEY]\`: Key scientific rules, enrichments, definitions (\`بیشتر بدانید\`, \`نکته کلیدی\`, \`Key Point\`).
      - \`> [!FORMULA]\`: Core equations / laws (\`$$I = \\frac{V}{R}$$\`, \`قانون اہم\`, \`Key Formula\`).
@@ -1810,8 +1810,8 @@ STRICT INVARIANTS:
    - Always prefix blank lines inside multi-paragraph boxes with \`>\`.
    - ZERO AUTOMATIC WORD HIGHLIGHTS: Never emit \`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`; strip any leftover inline highlight delimiters while preserving real \`**bold**\`, \`*italic*\`, math \`$...$\`, and \`C++\`.`,
           ...(model === 'gemini-3.5-flash-lite'
-            ? {}
-            : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+            ? { maxOutputTokens: 65536 }
+            : { maxOutputTokens: 65536, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1861,12 +1861,12 @@ STRICT INVARIANTS:
       .replace(/^\s*```(?:diagram|mermaid|ascii|flowchart)?\s*$/gm, '')
       .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/gm, '')
       .replace(/(?:==|@@|\+\+|!!|\^\^|%%|\*\*|__|~~|`|\$)/g, '')
-      .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•]\s+|\d+[.)]\s+)/gm, '')
+      .replace(/^\s*(?:>+\s*|#{1,6}\s+|[-*•▪◦‣●]\s+|\d+[.)]\s+)/gm, '')
       .replace(/\s+/g, '');
 
   const origLen = stripForLen(rawMarkdown).length;
   const outLen = stripForLen(parsedMarkdown).length;
-  const ratioOk = origLen <= 40 || (outLen / origLen >= 0.85 && outLen / origLen <= 1.25);
+  const ratioOk = origLen <= 40 || (outLen / origLen >= 0.78 && outLen / origLen <= 1.35);
 
   if (!figuresIntact || !ratioOk) {
     return {

@@ -11,45 +11,147 @@ interface FerrofluidOrbProps {
   outputLevelRef: RefObject<number>;
 }
 
+interface HslColor {
+  h: number;
+  s: number;
+  l: number;
+  a: number;
+}
+
+interface ChannelPalette {
+  listen: HslColor;
+  think: HslColor;
+  speak: HslColor;
+}
+
 interface ChannelSpec {
-  listen: { h: number; s: number; l: number; a: number };
-  speak: { h: number; s: number; l: number; a: number };
+  dark: ChannelPalette;
+  light: ChannelPalette;
   shift: number;
   ox: number;
   oy: number;
-  leadStart: number;
-  leadEnd: number;
+  orbitAng: number;
+  triSpinMult: number;
+  triAngBase: number;
+  triOx: number;
+  triOy: number;
+  rate: number;
 }
 
+// Blue (Listening) -> Green (Thinking) -> Yellow (Speaking)
 const CHANNELS: ChannelSpec[] = [
   {
-    listen: { h: 148, s: 84, l: 42, a: 0.76 }, // Emerald Green
-    speak: { h: 55, s: 96, l: 54, a: 0.66 }, // Canary Yellow
+    dark: {
+      listen: { h: 188, s: 90, l: 44, a: 0.7 }, // Cyan-Blue
+      think: { h: 142, s: 84, l: 44, a: 0.72 }, // Vibrant Leaf Green
+      speak: { h: 55, s: 96, l: 54, a: 0.62 }, // Canary Yellow
+    },
+    light: {
+      listen: { h: 188, s: 88, l: 38, a: 0.56 },
+      think: { h: 142, s: 82, l: 38, a: 0.58 },
+      speak: { h: 51, s: 98, l: 49, a: 0.7 },
+    },
     shift: 0.0,
-    ox: -1.3,
+    ox: -1.2,
     oy: -0.9,
-    leadStart: 0.0,
-    leadEnd: 0.72,
+    orbitAng: 0,
+    triSpinMult: 0.85,
+    triAngBase: 0.0,
+    triOx: -1.0,
+    triOy: -0.8,
+    rate: 5.2,
   },
   {
-    listen: { h: 164, s: 86, l: 42, a: 0.72 }, // Mint / Seafoam Green
-    speak: { h: 45, s: 96, l: 50, a: 0.68 }, // Golden Yellow
+    dark: {
+      listen: { h: 208, s: 90, l: 50, a: 0.72 }, // Ocean Azure Blue
+      think: { h: 158, s: 86, l: 42, a: 0.7 }, // Emerald Green
+      speak: { h: 45, s: 96, l: 50, a: 0.62 }, // Golden Yellow
+    },
+    light: {
+      listen: { h: 208, s: 88, l: 44, a: 0.58 },
+      think: { h: 158, s: 84, l: 36, a: 0.58 },
+      speak: { h: 43, s: 96, l: 48, a: 0.64 },
+    },
     shift: 0.45,
     ox: 0.0,
-    oy: 1.4,
-    leadStart: 0.14,
-    leadEnd: 0.86,
+    oy: 1.3,
+    orbitAng: (Math.PI * 2) / 3,
+    triSpinMult: -0.72,
+    triAngBase: 0.65,
+    triOx: 1.0,
+    triOy: -0.6,
+    rate: 4.1,
   },
   {
-    listen: { h: 186, s: 88, l: 44, a: 0.74 }, // Aqua Teal
-    speak: { h: 35, s: 92, l: 47, a: 0.72 }, // Warm Honey Amber
+    dark: {
+      listen: { h: 225, s: 85, l: 55, a: 0.8 }, // Cobalt Blue
+      think: { h: 172, s: 85, l: 40, a: 0.74 }, // Jade Green
+      speak: { h: 35, s: 92, l: 47, a: 0.64 }, // Honey Amber
+    },
+    light: {
+      listen: { h: 225, s: 84, l: 48, a: 0.64 },
+      think: { h: 172, s: 84, l: 35, a: 0.6 },
+      speak: { h: 35, s: 94, l: 46, a: 0.6 },
+    },
     shift: 0.9,
-    ox: 1.3,
+    ox: 1.2,
     oy: -0.5,
-    leadStart: 0.28,
-    leadEnd: 1.0,
+    orbitAng: (Math.PI * 4) / 3,
+    triSpinMult: 0.62,
+    triAngBase: 1.35,
+    triOx: 0.0,
+    triOy: 1.1,
+    rate: 3.2,
+  },
+  {
+    dark: {
+      listen: { h: 205, s: 85, l: 48, a: 0.0 },
+      think: { h: 155, s: 85, l: 42, a: 0.0 },
+      speak: { h: 50, s: 96, l: 52, a: 0.56 },
+    },
+    light: {
+      listen: { h: 205, s: 85, l: 42, a: 0.0 },
+      think: { h: 155, s: 85, l: 38, a: 0.0 },
+      speak: { h: 48, s: 97, l: 48, a: 0.58 },
+    },
+    shift: 1.4,
+    ox: -1.1,
+    oy: 0.7,
+    orbitAng: 0,
+    triSpinMult: -0.95,
+    triAngBase: 2.05,
+    triOx: -1.1,
+    triOy: 0.7,
+    rate: 4.4,
+  },
+  {
+    dark: {
+      listen: { h: 205, s: 85, l: 48, a: 0.0 },
+      think: { h: 155, s: 85, l: 42, a: 0.0 },
+      speak: { h: 40, s: 94, l: 49, a: 0.56 },
+    },
+    light: {
+      listen: { h: 205, s: 85, l: 42, a: 0.0 },
+      think: { h: 155, s: 85, l: 38, a: 0.0 },
+      speak: { h: 39, s: 95, l: 46, a: 0.56 },
+    },
+    shift: 2.1,
+    ox: 1.1,
+    oy: 0.7,
+    orbitAng: 0,
+    triSpinMult: 1.05,
+    triAngBase: 2.75,
+    triOx: 1.1,
+    triOy: 0.7,
+    rate: 3.8,
   },
 ];
+
+interface ChannelWeights {
+  listen: number;
+  think: number;
+  speak: number;
+}
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -116,6 +218,32 @@ function drawSmoothClosedLoop(
   ctx.closePath();
 }
 
+function evalRoundedTriangle(a: number, roundness = 0.048): number {
+  const thetaSmooth = Math.acos(Math.cos(3 * a) * (1 - roundness)) / 3;
+  const rExact = 0.5 / Math.cos(Math.PI / 3 - thetaSmooth);
+  return rExact / 0.64;
+}
+
+function getTriangleCountFloat(t: number): number {
+  const cycle = ((t % 4.2) + 4.2) % 4.2;
+  if (cycle < 0.95) return 5.0;
+  if (cycle < 1.45) return 5.0 - smoothstep(0.95, 1.45, cycle);
+  if (cycle < 2.35) return 4.0;
+  if (cycle < 2.85) return 4.0 - smoothstep(2.35, 2.85, cycle);
+  if (cycle < 3.7) return 3.0;
+  return 3.0 + 2.0 * smoothstep(3.7, 4.2, cycle);
+}
+
+function getTrianglePresence(idx: number, triCountFloat: number): number {
+  if (idx < 3) return 1;
+  if (idx === 3) return Math.max(0, Math.min(1, triCountFloat - 3));
+  return Math.max(0, Math.min(1, triCountFloat - 4));
+}
+
+function sampleThinkingCadence(t: number): number {
+  return 0.34 + 0.18 * Math.sin(t * 3.4) + 0.08 * Math.cos(t * 7.2);
+}
+
 export function FerrofluidOrb({
   isActive,
   phase,
@@ -131,14 +259,16 @@ export function FerrofluidOrb({
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const startLoopRef = useRef<() => void>(() => {});
+  const resetOnEnterRef = useRef<() => void>(() => {});
   const morphImpulseRef = useRef(0);
 
   useEffect(() => {
     if (phase === 'entering') {
-      morphImpulseRef.current = 0.72;
+      morphImpulseRef.current = 0.68;
+      resetOnEnterRef.current();
       startLoopRef.current();
     } else if (phase === 'exiting') {
-      morphImpulseRef.current = 0.58;
+      morphImpulseRef.current = 0.5;
       startLoopRef.current();
     } else if (phase === 'active') {
       startLoopRef.current();
@@ -160,11 +290,47 @@ export function FerrofluidOrb({
     let dpr = 1;
     let rafId: number | null = null;
     let lastTimestamp = 0;
+    let sessionElapsed = 0;
+    let speakElapsed = 0;
     let wavePhase = 0;
-    let modeMix = modeRef.current === 'speaking' ? 1 : 0;
+    let thinkSpin = 0;
+    let speakSpin = 0;
     let smoothedLevel = 0;
     let visualAlpha = phaseRef.current === 'idle' ? 0 : 1;
     let capsuleMix = 0;
+    let prevTarget: 'listen' | 'think' | 'speak' = 'listen';
+
+    let themeMix = document.documentElement.classList.contains('dark') ? 0 : 1;
+
+    const chWeights: ChannelWeights[] = CHANNELS.map((_, idx) => ({
+      listen: idx < 3 ? 1 : 0,
+      think: 0,
+      speak: 0,
+    }));
+
+    const setInstantWeights = (stateName: 'listen' | 'think' | 'speak') => {
+      chWeights.forEach((cw, idx) => {
+        if (idx >= 3) {
+          cw.listen = 0;
+          cw.think = 0;
+          cw.speak = stateName === 'speak' ? 1 : 0;
+        } else {
+          cw.listen = stateName === 'listen' ? 1 : 0;
+          cw.think = stateName === 'think' ? 1 : 0;
+          cw.speak = stateName === 'speak' ? 1 : 0;
+        }
+      });
+    };
+
+    resetOnEnterRef.current = () => {
+      sessionElapsed = 0;
+      speakElapsed = 0;
+      const cur = modeRef.current;
+      const target = cur === 'speaking' ? 'speak' : cur === 'thinking' ? 'think' : 'listen';
+      prevTarget = target;
+      setInstantWeights(target);
+      themeMix = document.documentElement.classList.contains('dark') ? 0 : 1;
+    };
 
     const syncCanvasSize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -191,40 +357,159 @@ export function FerrofluidOrb({
       ctx.restore();
     };
 
+    const buildChannelGeometry = (
+      ch: ChannelSpec,
+      idx: number,
+      w: ChannelWeights,
+      cx: number,
+      cy: number,
+      minDim: number,
+      motionScale: number,
+      triPresence: number
+    ) => {
+      const extraScale = idx < 3 ? 1 : 0.55 + 0.45 * triPresence;
+      const scaleMult = (w.listen * 1.0 + w.think * 0.86 + w.speak * 0.73) * extraScale;
+      const circleR = minDim * (0.255 + smoothedLevel * 0.028 * motionScale) * scaleMult;
+
+      // Bridge horizontally across the wide composer bar while morphing, settling to 0 at orb
+      const pillRx = width * 0.45 * scaleMult;
+      const pillRy = Math.max(7, height * 0.36) * scaleMult;
+      const rxBase = lerp(circleR, pillRx, capsuleMix);
+      const ryBase = lerp(circleR, pillRy, capsuleMix);
+
+      const listenSplit = minDim * (0.006 + smoothedLevel * 0.022 * motionScale);
+      const listenOx = ch.ox * listenSplit * (1 + capsuleMix * 6.5);
+      const listenOy = ch.oy * listenSplit * (1 + capsuleMix * 0.35);
+
+      const orbitR = minDim * (0.038 + smoothedLevel * 0.022 * motionScale);
+      const thinkOx = Math.cos(thinkSpin + ch.orbitAng) * orbitR;
+      const thinkOy = Math.sin(thinkSpin + ch.orbitAng) * orbitR;
+
+      const speakOrbit = minDim * (0.008 + smoothedLevel * 0.012 * motionScale) * triPresence;
+      const speakOx = ch.triOx * speakOrbit;
+      const speakOy = ch.triOy * speakOrbit;
+
+      const ox = cx + w.listen * listenOx + w.think * thinkOx + w.speak * speakOx;
+      const oy = cy + w.listen * listenOy + w.think * thinkOy + w.speak * speakOy;
+
+      const impulse = prefersReducedMotion ? 0 : morphImpulseRef.current;
+      const wobL = minDim * (0.012 + smoothedLevel * 0.055 * motionScale + impulse * 0.014);
+      const wobT = minDim * (0.026 + smoothedLevel * 0.028 * motionScale);
+      const microWobS = minDim * (0.004 + smoothedLevel * 0.012 * motionScale);
+
+      const triRot = speakSpin * ch.triSpinMult + ch.triAngBase;
+      const pts: Array<{ x: number; y: number }> = [];
+      const count = 72;
+
+      for (let i = 0; i < count; i++) {
+        const ang = (i / count) * Math.PI * 2;
+
+        const rListen =
+          (Math.sin(ang * 3 + wavePhase * 1.9 + ch.shift) * 0.58 +
+            Math.cos(ang * 5 - wavePhase * 2.5 + ch.shift * 1.3) * 0.42) *
+          wobL;
+
+        const rThink =
+          (Math.sin(ang * 4 - thinkSpin * 2.1 + ch.shift * 0.6) * 0.65 +
+            Math.cos(ang * 2 + thinkSpin * 1.4) * 0.35) *
+          wobT;
+
+        const triProfile = evalRoundedTriangle(ang - triRot, 0.048);
+        const triPulse = Math.sin(ang * 3 + wavePhase * 2.5 + ch.shift) * microWobS;
+
+        const morphPinch =
+          capsuleMix *
+          (Math.sin(ang * 2 - wavePhase * 3.2 + ch.shift * 1.8) * (4.0 + impulse * 4.8) +
+            Math.cos(ang * 4 + wavePhase * 2.4) * 2.0);
+
+        const shapeScale = w.listen * 1 + w.think * 1 + w.speak * triProfile;
+        const delta = w.listen * rListen + w.think * rThink + w.speak * triPulse;
+
+        const rx = Math.max(
+          2,
+          rxBase * shapeScale + delta * (1 + capsuleMix * 0.45) + morphPinch
+        );
+        const ry = Math.max(
+          2,
+          ryBase * shapeScale + delta * (1 - capsuleMix * 0.35) + morphPinch * 0.32
+        );
+
+        pts.push({
+          x: ox + Math.cos(ang) * rx,
+          y: oy + Math.sin(ang) * ry,
+        });
+      }
+
+      return pts;
+    };
+
+    const drawThemePass = (
+      isLight: boolean,
+      passAlpha: number,
+      geometries: Array<Array<{ x: number; y: number }>>,
+      presences: number[],
+      triCountFloat: number,
+      alphaOut: number
+    ) => {
+      ctx.globalCompositeOperation = isLight ? 'source-over' : 'screen';
+      const stackBalance = 3 / Math.max(3, triCountFloat);
+
+      CHANNELS.forEach((ch, idx) => {
+        const w = chWeights[idx];
+        const presence = presences[idx];
+        const effectiveSpeak = w.speak * presence;
+        const totalVis = w.listen + w.think + effectiveSpeak;
+        if (totalVis <= 0.01) return;
+
+        const pal = isLight ? ch.light : ch.dark;
+        const h =
+          (w.listen * pal.listen.h + w.think * pal.think.h + effectiveSpeak * pal.speak.h) /
+          totalVis;
+        const s =
+          (w.listen * pal.listen.s + w.think * pal.think.s + effectiveSpeak * pal.speak.s) /
+          totalVis;
+        const l =
+          (w.listen * pal.listen.l + w.think * pal.think.l + effectiveSpeak * pal.speak.l) /
+          totalVis;
+
+        const speakAlpha = pal.speak.a * (0.72 + 0.28 * stackBalance) * presence;
+        const a = (w.listen * pal.listen.a + w.think * pal.think.a + w.speak * speakAlpha) * alphaOut;
+
+        if (a <= 0.005) return;
+
+        ctx.globalAlpha = passAlpha;
+        drawSmoothClosedLoop(ctx, geometries[idx]);
+        ctx.fillStyle = hslToRgba(h, s, l, a);
+        ctx.fill();
+      });
+    };
+
     const renderChromaticOrb = () => {
       if (width <= 0 || height <= 0) return;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
       clearFullCanvas();
       if (visualAlpha <= 0.004) return;
 
       const alphaOut = visualAlpha * visualAlpha * (3 - 2 * visualAlpha);
-      const isDark = document.documentElement.classList.contains('dark');
       const cx = width * 0.5;
       const cy = height * 0.5;
       const minDim = Math.min(width, height);
-
-      // Final 136x136 sphere radius matches the original resting geometry identically
-      const circleR = minDim * (0.31 + smoothedLevel * 0.045);
-
-      // When stretched inside the wide input capsule, adapt radii to bridge the full box
-      const pillRx = width * 0.455;
-      const pillRy = Math.max(8, height * 0.37);
-      const rxBase = lerp(circleR, pillRx, capsuleMix);
-      const ryBase = lerp(circleR, pillRy, capsuleMix);
-
+      const motionScale = prefersReducedMotion ? 0.45 : 1;
       const impulse = prefersReducedMotion ? 0 : morphImpulseRef.current;
 
-      // Subtle atmospheric plasma halo only during capsule-to-orb condensation/expansion
+      // Soft sky-blue plasma halo only during box-to-orb condensation / expansion
       if (capsuleMix > 0.03 || impulse > 0.08) {
-        const haloAlpha = Math.min(0.32, (capsuleMix * 0.26 + impulse * 0.14) * alphaOut);
-        const haloRx = Math.max(rxBase * 1.16, 40);
-        const haloRy = Math.max(ryBase * 1.45, 28);
+        const haloAlpha = Math.min(0.28, (capsuleMix * 0.24 + impulse * 0.12) * alphaOut);
+        const haloRx = Math.max(width * 0.46, 40);
+        const haloRy = Math.max(height * 0.44, 28);
         ctx.save();
         ctx.translate(cx, cy);
         ctx.scale(1, haloRy / haloRx);
         const grad = ctx.createRadialGradient(0, 0, haloRx * 0.1, 0, 0, haloRx);
-        grad.addColorStop(0, hslToRgba(162, 86, isDark ? 52 : 44, haloAlpha));
-        grad.addColorStop(0.55, hslToRgba(174, 82, isDark ? 48 : 42, haloAlpha * 0.45));
-        grad.addColorStop(1, hslToRgba(174, 82, 48, 0));
+        grad.addColorStop(0, hslToRgba(202, 88, 56, haloAlpha));
+        grad.addColorStop(0.55, hslToRgba(212, 85, 50, haloAlpha * 0.42));
+        grad.addColorStop(1, hslToRgba(212, 85, 50, 0));
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(0, 0, haloRx, 0, Math.PI * 2);
@@ -232,51 +517,32 @@ export function FerrofluidOrb({
         ctx.restore();
       }
 
-      ctx.globalCompositeOperation = isDark ? 'screen' : 'multiply';
-      const splitAmp = 0.8 + smoothedLevel * 3.8;
-      const count = 64;
+      const triCountFloat = getTriangleCountFloat(speakElapsed);
+      const presences = CHANNELS.map((_, idx) => getTrianglePresence(idx, triCountFloat));
 
-      for (const ch of CHANNELS) {
-        const cMix = smoothstep(ch.leadStart, ch.leadEnd, modeMix);
-        const h = lerp(ch.listen.h, ch.speak.h, cMix);
-        const s = lerp(ch.listen.s, ch.speak.s, cMix);
-        const lBase = lerp(ch.listen.l, ch.speak.l, cMix);
-        const l = isDark ? lBase : Math.max(36, lBase - 4);
-        const a = lerp(ch.listen.a, ch.speak.a, cMix) * alphaOut;
+      const geometries = CHANNELS.map((ch, idx) =>
+        buildChannelGeometry(
+          ch,
+          idx,
+          chWeights[idx],
+          cx,
+          cy,
+          minDim,
+          motionScale,
+          presences[idx]
+        )
+      );
 
-        // Horizontal stream convergence during capsule morph, tightening cleanly to orb offset
-        const ox = cx + ch.ox * splitAmp * (1 + capsuleMix * 6.5);
-        const oy = cy + ch.oy * splitAmp * (1 + capsuleMix * 0.35);
-
-        const pts: Array<{ x: number; y: number }> = [];
-        const wob = prefersReducedMotion
-          ? 0.8
-          : 1.8 + smoothedLevel * 9.5 + impulse * 3.4;
-
-        for (let i = 0; i < count; i++) {
-          const ang = (i / count) * Math.PI * 2;
-          const baseRipple =
-            Math.sin(ang * 3 + wavePhase * 1.9 + ch.shift) * wob * 0.55 +
-            Math.cos(ang * 5 - wavePhase * 2.6 + ch.shift * 1.4) * wob * 0.35;
-
-          // Surface-tension pinch wave flowing inward/outward along the horizontal axis during morph
-          const morphPinch =
-            capsuleMix *
-            (Math.sin(ang * 2 - wavePhase * 3.2 + ch.shift * 1.8) * (4.2 + impulse * 5.0) +
-              Math.cos(ang * 4 + wavePhase * 2.4) * 2.2);
-
-          const rx = Math.max(2, rxBase + baseRipple * (1 + capsuleMix * 0.5) + morphPinch);
-          const ry = Math.max(2, ryBase + baseRipple * (1 - capsuleMix * 0.35) + morphPinch * 0.32);
-
-          pts.push({
-            x: ox + Math.cos(ang) * rx,
-            y: oy + Math.sin(ang) * ry,
-          });
-        }
-        drawSmoothClosedLoop(ctx, pts);
-        ctx.fillStyle = hslToRgba(h, s, l, a);
-        ctx.fill();
+      if (themeMix <= 0.001) {
+        drawThemePass(false, 1, geometries, presences, triCountFloat, alphaOut);
+      } else if (themeMix >= 0.999) {
+        drawThemePass(true, 1, geometries, presences, triCountFloat, alphaOut);
+      } else {
+        drawThemePass(false, 1 - themeMix, geometries, presences, triCountFloat, alphaOut);
+        drawThemePass(true, themeMix, geometries, presences, triCountFloat, alphaOut);
       }
+
+      ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'source-over';
     };
 
@@ -284,6 +550,7 @@ export function FerrofluidOrb({
       if (!lastTimestamp) lastTimestamp = timestamp;
       const dt = Math.min((timestamp - lastTimestamp) / 1000, 0.05);
       lastTimestamp = timestamp;
+      sessionElapsed += dt;
       syncCanvasSize();
 
       const currentPhase = phaseRef.current;
@@ -291,6 +558,7 @@ export function FerrofluidOrb({
 
       if (currentPhase === 'idle' && !isActiveRef.current) {
         visualAlpha = 0;
+        smoothedLevel = 0;
         clearFullCanvas();
         rafId = null;
         lastTimestamp = 0;
@@ -310,36 +578,50 @@ export function FerrofluidOrb({
       const aspect = width / Math.max(1, height);
       const rawCapsule = clamp01((aspect - 1.04) / 2.8);
       capsuleMix += (rawCapsule - capsuleMix) * (1 - Math.exp(-dt * 18));
-
       morphImpulseRef.current *= Math.exp(-dt * 4.2);
 
       const currentMode = modeRef.current;
-      // 0 = Listening (Green), 1 = AI Speaking (Yellow)
-      const targetMix =
-        currentMode === 'speaking' ? 1 : currentMode === 'thinking' ? 0.45 : 0;
+      const targetState: 'listen' | 'think' | 'speak' =
+        currentMode === 'speaking'
+          ? 'speak'
+          : currentMode === 'thinking'
+            ? 'think'
+            : 'listen';
 
-      const transitionRate = 1.15;
-      if (modeMix < targetMix) {
-        modeMix = Math.min(targetMix, modeMix + dt * transitionRate);
-      } else if (modeMix > targetMix) {
-        modeMix = Math.max(targetMix, modeMix - dt * transitionRate);
+      if (targetState === 'speak') {
+        if (prevTarget !== 'speak') speakElapsed = 0;
+        else speakElapsed += dt;
+      }
+      prevTarget = targetState;
+
+      CHANNELS.forEach((ch, idx) => {
+        const cw = chWeights[idx];
+        const k = 1 - Math.exp(-dt * ch.rate);
+        cw.listen += ((targetState === 'listen' ? 1 : 0) - cw.listen) * k;
+        cw.think += ((targetState === 'think' ? 1 : 0) - cw.think) * k;
+        cw.speak += ((targetState === 'speak' ? 1 : 0) - cw.speak) * k;
+      });
+
+      const targetThemeMix = document.documentElement.classList.contains('dark') ? 0 : 1;
+      const themeRate = 2.5;
+      if (themeMix < targetThemeMix) {
+        themeMix = Math.min(targetThemeMix, themeMix + dt * themeRate);
+      } else if (themeMix > targetThemeMix) {
+        themeMix = Math.max(targetThemeMix, themeMix - dt * themeRate);
       }
 
-      const listenLevel = Math.max(0.05, inputLevelRef.current ?? 0);
-      const speakLevel = Math.max(0.08, outputLevelRef.current ?? 0);
-      const thinkLevel =
-        currentMode === 'thinking' ? 0.24 + 0.1 * Math.sin(timestamp * 0.005) : 0;
+      const wMid = chWeights[1];
+      const listenLvl = Math.max(0.06, inputLevelRef.current ?? 0);
+      const thinkLvl = sampleThinkingCadence(sessionElapsed);
+      const speakLvl = Math.max(0.12, outputLevelRef.current ?? 0);
 
-      const rawLevel =
-        currentMode === 'speaking'
-          ? speakLevel
-          : currentMode === 'thinking'
-            ? thinkLevel
-            : lerp(listenLevel, speakLevel, modeMix);
-
+      const rawLevel = wMid.listen * listenLvl + wMid.think * thinkLvl + wMid.speak * speakLvl;
       const rate = rawLevel > smoothedLevel ? 0.3 : 0.085;
       smoothedLevel += (rawLevel - smoothedLevel) * rate;
+
       wavePhase += dt * (0.7 + smoothedLevel * 4.0 + capsuleMix * 1.4);
+      thinkSpin += dt * (2.4 + smoothedLevel * 2.2);
+      speakSpin += dt * (0.75 + smoothedLevel * 1.5);
 
       renderChromaticOrb();
 

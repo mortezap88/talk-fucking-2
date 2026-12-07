@@ -437,7 +437,7 @@ export function NotesTab({ chatId, note, onSaveNote, onNoteDraftChange }: NotesT
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       onPaste={handlePaste}
-      className={`flex-1 min-h-0 flex flex-col bg-white dark:bg-slate-900 px-6 sm:px-8 pt-14 pb-6 transition-colors ${
+      className={`flex-1 min-h-0 flex flex-col bg-white dark:bg-slate-900 px-6 sm:px-8 pt-4 pb-6 transition-colors ${
         isDraggingFiles
           ? 'ring-2 ring-inset ring-sky-500/45 bg-sky-50/20 dark:bg-sky-950/15'
           : ''

@@ -23,14 +23,20 @@ export function RightPanelSwitcher({
   isCompacting,
   memoryError,
 }: RightPanelSwitcherProps) {
+  const isDocSurface = activeTab === 'notes' || activeTab === 'textbook';
   return (
-    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 select-none">
-
+    <div
+      className={`shrink-0 z-20 flex items-center justify-center px-4 py-2.5 border-b border-slate-200/70 dark:border-slate-800/70 select-none transition-colors ${
+        isDocSurface
+          ? 'bg-white dark:bg-slate-900'
+          : 'bg-slate-50 dark:bg-slate-950'
+      }`}
+    >
       <nav
         role="tablist"
         aria-orientation="horizontal"
         aria-label="Study workspace right panel"
-        className="h-9 inline-flex items-center gap-1 px-1 rounded-lg bg-slate-100/95 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/70 backdrop-blur-xs shadow-xs"
+        className="h-9 inline-flex items-center gap-1 px-1 rounded-lg bg-slate-100/95 dark:bg-slate-800/90 border border-slate-200/80 dark:border-slate-700/70 shadow-xs"
       >
         {RIGHT_TABS.map(({ id, label, Icon }) => {
           const isActive = activeTab === id;

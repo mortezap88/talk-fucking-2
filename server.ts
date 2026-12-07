@@ -995,12 +995,25 @@ async function startServer(): Promise<void> {
 
   // Frontend Vite / static middleware
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer } = await import('vite');
-    const vite = await createServer({
-      server: { middlewareMode: true, hmr: false },
-      appType: 'spa',
+    const viteReadyPromise = import('vite').then(({ createServer }) =>
+      createServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          ...(process.env.DISABLE_HMR === 'true' ? { watch: null } : {}),
+        },
+        appType: 'spa',
+      })
+    );
+    viteReadyPromise.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));

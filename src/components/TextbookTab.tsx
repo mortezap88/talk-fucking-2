@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -7,19 +8,25 @@ import {
   type ClipboardEvent,
   type CSSProperties,
   type DragEvent,
+  type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
-  GripVertical,
+  AlignLeft,
+  Check,
+  Copy,
   ImagePlus,
-  Merge,
+  IndentDecrease,
+  IndentIncrease,
+  List,
+  ListOrdered,
+  Quote,
   RotateCcw,
-  Scissors,
   Trash2,
   Upload,
+  Workflow,
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -48,50 +55,55 @@ import {
 } from '../utils/docExtractor';
 import { renderPdfToPageImages } from '../utils/pdfRenderer';
 import {
-  findInitialLineTargetIndex,
-  measureDragBaseLineTargets,
-} from '../utils/lineMetrics';
-import {
   getNextTextbookImageCode,
   normalizeTextbookFigureCodes,
 } from '../utils/textbookImages';
 import {
-  appendDroppedTextToTextbook,
-  applyHierarchyEnterKey,
-  applyHierarchyTabKey,
-  applyLineDraggedFigurePlacement,
-  buildDragBaseFlow,
-  buildHierarchyTree,
-  classifyBoxGroupVariant,
-  classifyTextBlockHeadingMeta,
   cleanConsistentFigureCaption,
-  coalesceAdjacentTextBlocks,
-  computeTextbookBlockHierarchy,
   dedupeAdjacentFigureCaptions,
   extractStandaloneUrlsFromPaste,
   extractUrlsFromDropData,
   formatTextbookImageLabel,
-  type HierarchyTreeNode,
-  type LineSnapTarget,
-  mergeSplitTableBlocks,
-  mergeTextBlockWithNext,
-  moveTextbookBlock,
-  moveTextbookBlockToTail,
-  normalizeBlocksToParagraphs,
   normalizeTextbookHeadingHierarchy,
-  reorderTextbookBlock,
-  resolveLineDragTarget,
-  resolveSplitTextParts,
   restoreTextbookPackageFromFormatFix,
   serializeTextbookPackageForFormatFix,
-  splitMarkdownIntoParagraphs,
-  splitTextBlockAtOffset,
+  unwrapSoftWrappedMarkdownLines,
 } from '../utils/textbookLayout';
+import {
+  applyDocBackspace,
+  applyDocEnter,
+  applyDocFormatCommand,
+  applyDocForwardDelete,
+  applyDocTab,
+  blocksToDocNodes,
+  buildDocVisualTree,
+  deleteDocSelection,
+  docNodesToBlocks,
+  ensureEditableDocNodes,
+  getCalloutTheme,
+  getHierarchyTierTheme,
+  insertPastedTextIntoDoc,
+  isHeadingStyle,
+  isListStyle,
+  normalizeBoldRanges,
+  recomputeListMarkers,
+  serializeDocRangeToPlainText,
+  serializeTableRowCellsToLineFields,
+  type DocTableCell,
+  type DocVisualTreeNode,
+  type TextbookDocFigureNode,
+  type TextbookDocFormatCommand,
+  type TextbookDocLineNode,
+  type TextbookDocLineStyle,
+  type TextbookDocNode,
+  type TextbookDocSelection,
+} from '../utils/textbookDoc';
 import {
   detectDocumentDirection,
   resolveContextualDirection,
   type TextDirection,
 } from '../utils/pathwayLayout';
+import { clampContextMenuPosition } from '../utils/chatDeletion';
 import { createId } from '../utils/formatters';
 import {
   createUndoHistory,
@@ -102,13 +114,7 @@ import {
   stepUndo,
   type UndoHistory,
 } from '../utils/undoHistory';
-import {
-  getBookBoxCardClasses,
-  HierarchyGroupWrap,
-  RichMessage,
-} from './RichMessage';
 
-const BLOCK_DRAG_MIME = 'application/x-talk-block-id';
 const SPRING_LAYOUT = {
   type: 'spring' as const,
   stiffness: 440,
@@ -116,8 +122,14 @@ const SPRING_LAYOUT = {
   mass: 0.85,
 };
 
+interface DragNodeSnapTarget {
+  nodeIndex: number;
+  top: number;
+  bottom: number;
+}
+
 interface ActiveFigureDragState {
-  blockId: string;
+  nodeId: string;
   figureId: string;
   src: string;
   caption: string;
@@ -128,13 +140,19 @@ interface ActiveFigureDragState {
   startFlowTop: number;
   startCardTopInFlow: number;
   startScrollTop: number;
-  baseWidthPct: number;
   baseHeightPx: number;
-  baseBlocks: TextbookConvertedBlock[];
-  hadTailText: boolean;
-  lineTargets: LineSnapTarget[] | null;
+  baseNodes: TextbookDocNode[];
+  targets: DragNodeSnapTarget[] | null;
   targetIdx: number;
-  targetAlign: 'left' | 'center' | 'right';
+}
+
+interface TextbookContextMenuState {
+  x: number;
+  y: number;
+  selection: TextbookDocSelection;
+  activeStyle: TextbookDocLineStyle;
+  activeIndent: number;
+  hasTextSelection: boolean;
 }
 
 interface TextbookTabProps {
@@ -159,7 +177,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-
 function buildTextbookImages(
   figures: TextbookFigure[],
   blocks: TextbookConvertedBlock[]
@@ -173,22 +190,16 @@ function buildTextbookImages(
     .map((f) => f.image);
 }
 
-/**
- * Normalizes any existing TextbookData (including legacy separate `body` + `images` fields)
- * into a single ordered sequence of blocks + figures, separating any trailing user-authored
- * text block so the bottom composer stays seamlessly editable.
- */
 function hydrateUnifiedTextbook(textbook: TextbookData): {
-  committedBlocks: TextbookConvertedBlock[];
-  tailText: string;
-  tailBlockId: string;
+  docNodes: TextbookDocNode[];
   figures: TextbookFigure[];
   sourcePageCount: number;
 } {
   let blocks: TextbookConvertedBlock[] = [...(textbook.convertedBlocks ?? [])];
-  let figures: TextbookFigure[] = normalizeTextbookFigureCodes(textbook.convertedFigures ?? []);
+  let figures: TextbookFigure[] = normalizeTextbookFigureCodes(
+    textbook.convertedFigures ?? []
+  );
 
-  // Migrate legacy Box 1 text if present
   if (textbook.body && textbook.body.trim()) {
     const bodyTrimmed = textbook.body.trim();
     const alreadyPresent = blocks.some(
@@ -207,7 +218,6 @@ function hydrateUnifiedTextbook(textbook: TextbookData): {
     }
   }
 
-  // Migrate legacy unconverted images if no converted blocks/figures were stored yet
   if (blocks.length === 0 && figures.length === 0 && textbook.images?.length > 0) {
     const migratedFigures: TextbookFigure[] = [];
     const migratedBlocks: TextbookConvertedBlock[] = [];
@@ -216,7 +226,9 @@ function hydrateUnifiedTextbook(textbook: TextbookData): {
       .forEach((img) => {
         const figId = img.id || createId('tbfig');
         const code = img.textbookCode || getNextTextbookImageCode(migratedFigures);
-        const caption = cleanConsistentFigureCaption(img.caption || cleanImageLabel(img.name));
+        const caption = cleanConsistentFigureCaption(
+          img.caption || cleanImageLabel(img.name)
+        );
         migratedFigures.push({
           id: figId,
           code,
@@ -244,17 +256,16 @@ function hydrateUnifiedTextbook(textbook: TextbookData): {
     blocks = migratedBlocks;
   }
 
-  // Keep every paragraph as an independent formatted block; bottom tail stays ready for new input
   const normalizedBlocks = dedupeAdjacentFigureCaptions(
-    normalizeTextbookHeadingHierarchy(
-      normalizeBlocksToParagraphs(blocks, () => createId('tbb'), true)
-    )
+    normalizeTextbookHeadingHierarchy(blocks)
+  );
+  const docNodes = ensureEditableDocNodes(
+    blocksToDocNodes(normalizedBlocks, () => createId('tbb')),
+    () => createId('tbb')
   );
 
   return {
-    committedBlocks: normalizedBlocks,
-    tailText: '',
-    tailBlockId: createId('tbb'),
+    docNodes,
     figures,
     sourcePageCount: textbook.sourcePageCount ?? 0,
   };
@@ -262,7 +273,10 @@ function hydrateUnifiedTextbook(textbook: TextbookData): {
 
 function cleanImageLabel(fileName: string | undefined): string {
   if (!fileName) return '';
-  const withoutExt = fileName.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').trim();
+  const withoutExt = fileName
+    .replace(/\.[a-z0-9]+$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
   if (!withoutExt || /^(image|pasted[-\s]?image[-\s]?\d*)$/i.test(withoutExt)) {
     return '';
   }
@@ -278,18 +292,70 @@ function extractTextbookContextHint(blocks: TextbookConvertedBlock[]): string {
   return prose.length > 1000 ? prose.slice(-1000) : prose;
 }
 
-function normalizeEditableText(raw: string): string {
-  return raw.replace(/\r\n/g, '\n').replace(/\u200B/g, '');
+function readSpanPlainText(el: HTMLElement | null): string {
+  if (!el) return '';
+  return (el.textContent || '').replace(/\r\n/g, '\n').replace(/\u200B/g, '');
 }
 
-function readEditableElementText(
-  el: HTMLTextAreaElement | HTMLDivElement | null
-): string | null {
-  if (!el) return null;
-  if (el instanceof HTMLTextAreaElement) {
-    return normalizeEditableText(el.value);
+function areBoldRangesEqual(
+  a?: Array<[number, number]>,
+  b?: Array<[number, number]>
+): boolean {
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  for (let i = 0; i < lenA; i++) {
+    if (a![i][0] !== b![i][0] || a![i][1] !== b![i][1]) return false;
   }
-  return normalizeEditableText(el.textContent ?? '');
+  return true;
+}
+
+function readSpanBoldRanges(el: HTMLElement | null): Array<[number, number]> | undefined {
+  if (!el) return undefined;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const ranges: Array<[number, number]> = [];
+  let offset = 0;
+  let cur = walker.nextNode() as Text | null;
+  while (cur) {
+    const clean = (cur.nodeValue || '').replace(/\u200B/g, '');
+    const len = clean.length;
+    if (len > 0) {
+      const parentTag = cur.parentElement?.closest('strong, b');
+      if (parentTag && el.contains(parentTag)) {
+        ranges.push([offset, offset + len]);
+      }
+      offset += len;
+    }
+    cur = walker.nextNode() as Text | null;
+  }
+  return normalizeBoldRanges(ranges, offset);
+}
+
+function renderTextAndBoldIntoSpan(
+  el: HTMLElement,
+  text: string,
+  boldRanges?: Array<[number, number]>
+) {
+  const norm = normalizeBoldRanges(boldRanges, text.length);
+  el.textContent = '';
+  if (!norm || norm.length === 0) {
+    el.appendChild(document.createTextNode(text));
+    return;
+  }
+  let cursor = 0;
+  for (const [start, end] of norm) {
+    if (start > cursor) {
+      el.appendChild(document.createTextNode(text.slice(cursor, start)));
+    }
+    const strong = document.createElement('strong');
+    strong.className = 'font-bold text-slate-950 dark:text-white';
+    strong.textContent = text.slice(start, end);
+    el.appendChild(strong);
+    cursor = end;
+  }
+  if (cursor < text.length) {
+    el.appendChild(document.createTextNode(text.slice(cursor)));
+  }
 }
 
 function dataUrlToFile(dataUrl: string, fallbackName: string): File | null {
@@ -342,9 +408,7 @@ function inspectClipboardImages(dt: DataTransfer | null): {
     if (item.kind === 'file') {
       const itemIsImage = item.type.startsWith('image/');
       const file = item.getAsFile();
-      if (file) {
-        pushFile(file, itemIsImage);
-      }
+      if (file) pushFile(file, itemIsImage);
     }
   }
   for (const file of Array.from(dt.files || [])) {
@@ -406,288 +470,463 @@ function clipboardPayloadToFiles(dt: DataTransfer | null): File[] {
     .filter((f): f is File => f !== null);
 }
 
-function getEditableCaretOffset(el: HTMLElement): number | undefined {
-  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-    return typeof el.selectionStart === 'number' ? el.selectionStart : undefined;
+// ============================================================================
+// Unified contentEditable DOM Selection Helpers
+// ============================================================================
+
+function getOffsetWithinLineSpan(
+  lineEl: HTMLElement,
+  container: Node,
+  offset: number
+): number {
+  if (container === lineEl) {
+    let len = 0;
+    for (let i = 0; i < offset && i < lineEl.childNodes.length; i++) {
+      const child = lineEl.childNodes[i];
+      if (child.nodeType === Node.TEXT_NODE) {
+        len += (child.nodeValue || '').replace(/\u200B/g, '').length;
+      } else if (child instanceof HTMLElement && child.dataset.emptyBr !== 'true') {
+        len += (child.textContent || '').replace(/\u200B/g, '').length;
+      }
+    }
+    return len;
   }
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return undefined;
-  const range = sel.getRangeAt(0);
-  if (!el.contains(range.startContainer)) return undefined;
-  const preRange = document.createRange();
-  preRange.selectNodeContents(el);
-  preRange.setEnd(range.startContainer, range.startOffset);
-  return preRange.toString().length;
+
+  try {
+    const r = document.createRange();
+    r.selectNodeContents(lineEl);
+    r.setEnd(container, offset);
+    return r.toString().replace(/\u200B/g, '').length;
+  } catch {
+    return 0;
+  }
 }
 
-function focusEditableAtPointOrEnd(
-  el: HTMLElement | null,
-  point?: { x: number; y: number } | null
-) {
-  if (!el) return;
-  if (el instanceof HTMLTextAreaElement) {
-    try {
-      el.focus({ preventScroll: true });
-    } catch {
-      el.focus();
+function getAllLineBounds(
+  nodes: TextbookDocNode[]
+): { firstIdx: number; lastIdx: number; lastLen: number } | null {
+  let firstIdx = -1;
+  let lastIdx = -1;
+  let lastLen = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.kind === 'line') {
+      if (firstIdx === -1) firstIdx = i;
+      lastIdx = i;
+      lastLen = n.text.length;
     }
-    const end = el.value.length;
-    el.setSelectionRange(end, end);
+  }
+  if (firstIdx === -1 || lastIdx === -1) return null;
+  return { firstIdx, lastIdx, lastLen };
+}
+
+function readDomSelectionFromCanvas(
+  canvasEl: HTMLElement | null,
+  nodes: TextbookDocNode[],
+  lineRefs: Record<string, HTMLElement | null>
+): TextbookDocSelection | null {
+  if (!canvasEl) return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!canvasEl.contains(range.startContainer) && !canvasEl.contains(range.endContainer)) {
+    return null;
+  }
+
+  const lineIndexById = new Map<string, number>();
+  const orderedLineIndices: number[] = [];
+  nodes.forEach((n, idx) => {
+    if (n.kind === 'line') {
+      lineIndexById.set(n.id, idx);
+      orderedLineIndices.push(idx);
+    }
+  });
+  if (orderedLineIndices.length === 0) return null;
+
+  const findLineSpan = (n: Node | null): HTMLElement | null => {
+    const el = n instanceof HTMLElement ? n : n?.parentElement;
+    if (!el) return null;
+    const found = el.closest('[data-line-id]') as HTMLElement | null;
+    return found && canvasEl.contains(found) ? found : null;
+  };
+
+  const resolveBoundary = (
+    container: Node,
+    offset: number,
+    side: 'start' | 'end'
+  ): { lineIdx: number; charOffset: number } => {
+    const directSpan = findLineSpan(container);
+    if (directSpan) {
+      const id = directSpan.dataset.lineId || '';
+      const idx = lineIndexById.get(id);
+      if (idx !== undefined) {
+        return {
+          lineIdx: idx,
+          charOffset: getOffsetWithinLineSpan(directSpan, container, offset),
+        };
+      }
+    }
+
+    // Fallback when selection boundary sits on root/container nodes (e.g., Ctrl+A or cross-block drag)
+    try {
+      const pt = document.createRange();
+      pt.setStart(container, offset);
+      pt.collapse(true);
+
+      if (side === 'start') {
+        for (const li of orderedLineIndices) {
+          const lineNode = nodes[li] as TextbookDocLineNode;
+          const el = lineRefs[lineNode.id];
+          if (!el) continue;
+          const elRange = document.createRange();
+          elRange.selectNodeContents(el);
+          // point is before or inside el if point <= elEnd
+          if (pt.compareBoundaryPoints(Range.START_TO_END, elRange) <= 0) {
+            return { lineIdx: li, charOffset: 0 };
+          }
+        }
+        const lastIdx = orderedLineIndices[orderedLineIndices.length - 1];
+        return {
+          lineIdx: lastIdx,
+          charOffset: (nodes[lastIdx] as TextbookDocLineNode).text.length,
+        };
+      } else {
+        for (let k = orderedLineIndices.length - 1; k >= 0; k--) {
+          const li = orderedLineIndices[k];
+          const lineNode = nodes[li] as TextbookDocLineNode;
+          const el = lineRefs[lineNode.id];
+          if (!el) continue;
+          const elRange = document.createRange();
+          elRange.selectNodeContents(el);
+          // point is inside or after el if point >= elStart
+          if (pt.compareBoundaryPoints(Range.START_TO_START, elRange) >= 0) {
+            return { lineIdx: li, charOffset: lineNode.text.length };
+          }
+        }
+        return { lineIdx: orderedLineIndices[0], charOffset: 0 };
+      }
+    } catch {
+      const first = orderedLineIndices[0];
+      const last = orderedLineIndices[orderedLineIndices.length - 1];
+      return side === 'start'
+        ? { lineIdx: first, charOffset: 0 }
+        : { lineIdx: last, charOffset: (nodes[last] as TextbookDocLineNode).text.length };
+    }
+  };
+
+  const start = resolveBoundary(range.startContainer, range.startOffset, 'start');
+  const end = range.collapsed
+    ? start
+    : resolveBoundary(range.endContainer, range.endOffset, 'end');
+
+  return {
+    startLineIdx: start.lineIdx,
+    startOffset: start.charOffset,
+    endLineIdx: end.lineIdx,
+    endOffset: end.charOffset,
+  };
+}
+
+function locateCharPositionInSpan(
+  el: HTMLElement,
+  charOffset: number
+): { node: Node; offset: number } {
+  const safeTarget = Math.max(0, charOffset);
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let remaining = safeTarget;
+  let lastText: Text | null = null;
+  let curr = walker.nextNode() as Text | null;
+
+  while (curr) {
+    lastText = curr;
+    const len = curr.nodeValue?.length ?? 0;
+    if (remaining <= len) {
+      return { node: curr, offset: remaining };
+    }
+    remaining -= len;
+    curr = walker.nextNode() as Text | null;
+  }
+
+  if (lastText) {
+    return { node: lastText, offset: lastText.nodeValue?.length ?? 0 };
+  }
+  return { node: el, offset: 0 };
+}
+
+function restoreDomSelectionInCanvas(
+  canvasEl: HTMLElement | null,
+  nodes: TextbookDocNode[],
+  lineRefs: Record<string, HTMLElement | null>,
+  sel: TextbookDocSelection
+) {
+  if (!canvasEl) return;
+  const startNode = nodes[sel.startLineIdx];
+  const endNode = nodes[sel.endLineIdx];
+  if (!startNode || startNode.kind !== 'line' || !endNode || endNode.kind !== 'line') {
     return;
   }
-  el.focus();
-  const sel = window.getSelection();
-  if (!sel) return;
+  const startEl = lineRefs[startNode.id];
+  const endEl = lineRefs[endNode.id];
+  if (!startEl || !endEl) return;
 
-  if (point) {
+  if (document.activeElement !== canvasEl && !canvasEl.contains(document.activeElement)) {
     try {
-      const docWithCaret = document as Document & {
-        caretRangeFromPoint?: (x: number, y: number) => Range | null;
-        caretPositionFromPoint?: (
-          x: number,
-          y: number
-        ) => { offsetNode: Node; offset: number } | null;
-      };
-      let caretRange: Range | null = null;
-      if (typeof docWithCaret.caretRangeFromPoint === 'function') {
-        caretRange = docWithCaret.caretRangeFromPoint(point.x, point.y);
-      } else if (typeof docWithCaret.caretPositionFromPoint === 'function') {
-        const pos = docWithCaret.caretPositionFromPoint(point.x, point.y);
-        if (pos) {
-          caretRange = document.createRange();
-          caretRange.setStart(pos.offsetNode, pos.offset);
-          caretRange.collapse(true);
-        }
-      }
-      if (caretRange && el.contains(caretRange.startContainer)) {
-        sel.removeAllRanges();
-        sel.addRange(caretRange);
-        return;
-      }
+      canvasEl.focus({ preventScroll: true });
     } catch {
-      // Fallback to end of element
+      canvasEl.focus();
     }
   }
 
+  const startPos = locateCharPositionInSpan(startEl, sel.startOffset);
+  const endPos = locateCharPositionInSpan(endEl, sel.endOffset);
   const range = document.createRange();
-  range.selectNodeContents(el);
-  range.collapse(false);
-  sel.removeAllRanges();
-  sel.addRange(range);
+  try {
+    range.setStart(startPos.node, startPos.offset);
+    range.setEnd(endPos.node, endPos.offset);
+    const domSel = window.getSelection();
+    if (domSel) {
+      domSel.removeAllRanges();
+      domSel.addRange(range);
+    }
+  } catch {
+    // Ignore edge DOM race safely
+  }
 }
 
-interface SeamlessEditableTextProps {
-  blockId: string;
-  value: string;
-  placeholder?: string;
-  ariaLabel: string;
-  dir?: TextDirection | 'auto';
-  className?: string;
-  onChange: (nextVal: string, meta?: { isNativeHistory?: boolean }) => void;
-  onPasteFiles?: (files: File[], caretOffset?: number) => void;
-  onPasteUrls?: (urls: string[], caretOffset?: number) => void;
-  onBlur?: (nextVal: string, relatedTarget: EventTarget | null) => void;
-  onBlurEmpty?: () => void;
-  registerRef: (el: HTMLTextAreaElement | null) => void;
+// ============================================================================
+// Memoized Leaf Line Component (Imperative DOM Text Sync = Zero Caret Jumps)
+// ============================================================================
+
+interface EditableLineTextProps {
+  lineId: string;
+  text: string;
+  boldRanges?: Array<[number, number]>;
+  dir: TextDirection;
+  className: string;
+  registerLineRef: (lineId: string, el: HTMLElement | null) => void;
 }
 
-function SeamlessEditableText({
-  blockId,
-  value,
-  placeholder = '',
-  ariaLabel,
-  dir = 'auto',
-  className = 'min-h-[1.6em]',
-  onChange,
-  onPasteFiles,
-  onPasteUrls,
-  onBlur,
-  onBlurEmpty,
-  registerRef,
-}: SeamlessEditableTextProps) {
-  const innerRef = useRef<HTMLTextAreaElement | null>(null);
-  const lastEmittedRef = useRef<string>(value);
-  const nativeUndoDepthRef = useRef(0);
-  const nativeRedoDepthRef = useRef(0);
-
-  const syncDatasetHistory = (el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    el.dataset.nativeUndoDepth = String(nativeUndoDepthRef.current);
-    el.dataset.nativeRedoDepth = String(nativeRedoDepthRef.current);
-  };
-
-  const syncTextareaHeight = (el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    const scroller = el.closest('.doc-scroll') as HTMLElement | null;
-    const savedScrollTop = scroller ? scroller.scrollTop : null;
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-    if (scroller && savedScrollTop !== null && scroller.scrollTop !== savedScrollTop) {
-      scroller.scrollTop = savedScrollTop;
-    }
-  };
+const EditableLineText = memo(function EditableLineText({
+  lineId,
+  text,
+  boldRanges,
+  dir,
+  className,
+  registerLineRef,
+}: EditableLineTextProps) {
+  const spanRef = useRef<HTMLSpanElement | null>(null);
 
   useLayoutEffect(() => {
-    nativeUndoDepthRef.current = 0;
-    nativeRedoDepthRef.current = 0;
-    syncDatasetHistory(innerRef.current);
-  }, [blockId]);
-
-  useLayoutEffect(() => {
-    lastEmittedRef.current = value;
-    syncTextareaHeight(innerRef.current);
-  }, [blockId, value]);
-
-  useEffect(() => {
-    const el = innerRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => syncTextareaHeight(el));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [blockId]);
-
-  const handleTextareaChange = (
-    el: HTMLTextAreaElement,
-    inputType?: string
-  ): string => {
-    const isHistory = inputType === 'historyUndo' || inputType === 'historyRedo';
-    if (inputType === 'historyUndo') {
-      nativeUndoDepthRef.current = Math.max(0, nativeUndoDepthRef.current - 1);
-      nativeRedoDepthRef.current += 1;
-      syncDatasetHistory(el);
-    } else if (inputType === 'historyRedo') {
-      nativeRedoDepthRef.current = Math.max(0, nativeRedoDepthRef.current - 1);
-      nativeUndoDepthRef.current += 1;
-      syncDatasetHistory(el);
-    } else if (inputType !== undefined) {
-      nativeUndoDepthRef.current += 1;
-      nativeRedoDepthRef.current = 0;
-      syncDatasetHistory(el);
-    }
-    syncTextareaHeight(el);
-    const nextVal = normalizeEditableText(el.value);
-    if (nextVal !== lastEmittedRef.current) {
-      lastEmittedRef.current = nextVal;
-      onChange(nextVal, { isNativeHistory: isHistory });
-    }
-    return nextVal;
-  };
-
-  const handleEditablePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const pastedFiles = clipboardPayloadToFiles(e.clipboardData);
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      e.stopPropagation();
-      const offset = getEditableCaretOffset(e.currentTarget);
-      onPasteFiles?.(pastedFiles, offset);
-      return;
-    }
-    const plain = e.clipboardData?.getData('text/plain');
-    if (plain && plain.length > 0) {
-      const pastedUrls = onPasteUrls ? extractStandaloneUrlsFromPaste(plain) : null;
-      if (pastedUrls && pastedUrls.length > 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        const offset = getEditableCaretOffset(e.currentTarget);
-        onPasteUrls?.(pastedUrls, offset);
-      }
-    }
-  };
-
-  const handleEditableKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.currentTarget.blur();
-      return;
-    }
-
-    if (e.nativeEvent.isComposing) return;
-
-    const el = e.currentTarget;
-    const selStart = el.selectionStart ?? el.value.length;
-    const selEnd = el.selectionEnd ?? selStart;
-
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const next = applyHierarchyTabKey(el.value, selStart, selEnd, e.shiftKey);
-      if (next.value !== el.value) {
-        lastEmittedRef.current = next.value;
-        nativeUndoDepthRef.current += 1;
-        nativeRedoDepthRef.current = 0;
-        syncDatasetHistory(el);
-        onChange(next.value);
-        requestAnimationFrame(() => {
-          if (innerRef.current) {
-            innerRef.current.selectionStart = next.selectionStart;
-            innerRef.current.selectionEnd = next.selectionEnd;
-            syncTextareaHeight(innerRef.current);
-          }
-        });
+    const el = spanRef.current;
+    if (!el) return;
+    if (text === '') {
+      const hasOnlyEmptyBr =
+        el.childNodes.length === 1 &&
+        el.firstChild instanceof HTMLBRElement &&
+        el.firstChild.dataset.emptyBr === 'true';
+      if (!hasOnlyEmptyBr) {
+        el.innerHTML = '<br data-empty-br="true" />';
       }
       return;
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const next = applyHierarchyEnterKey(el.value, selStart, selEnd);
-      if (next) {
-        e.preventDefault();
-        lastEmittedRef.current = next.value;
-        nativeUndoDepthRef.current += 1;
-        nativeRedoDepthRef.current = 0;
-        syncDatasetHistory(el);
-        onChange(next.value);
-        requestAnimationFrame(() => {
-          if (innerRef.current) {
-            innerRef.current.selectionStart = next.selectionStart;
-            innerRef.current.selectionEnd = next.selectionEnd;
-            syncTextareaHeight(innerRef.current);
-          }
-        });
-      }
+    // Remove stray placeholder <br> without disturbing live text nodes if content matches
+    const brs = el.querySelectorAll('br[data-empty-br="true"]');
+    brs.forEach((br) => br.remove());
+
+    const norm = normalizeBoldRanges(boldRanges, text.length);
+    if (
+      readSpanPlainText(el) !== text ||
+      !areBoldRangesEqual(readSpanBoldRanges(el), norm)
+    ) {
+      renderTextAndBoldIntoSpan(el, text, norm);
     }
-  };
+  }, [text, boldRanges, lineId]);
 
   return (
-    <textarea
+    <span
       ref={(el) => {
-        innerRef.current = el;
-        syncDatasetHistory(el);
-        registerRef(el);
+        spanRef.current = el;
+        registerLineRef(lineId, el);
       }}
-      rows={1}
-      value={value}
-      aria-label={ariaLabel}
-      placeholder={placeholder}
+      data-line-id={lineId}
       dir={dir}
-      onBlur={(e) => {
-        const syncedVal = normalizeEditableText(e.currentTarget.value);
-        if (syncedVal !== lastEmittedRef.current) {
-          lastEmittedRef.current = syncedVal;
-          onChange(syncedVal);
-        }
-        if (!syncedVal.trim()) {
-          onBlurEmpty?.();
-        }
-        onBlur?.(syncedVal, e.relatedTarget);
-      }}
-      onChange={(e) => {
-        const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType || 'insertText';
-        handleTextareaChange(e.currentTarget, inputType);
-      }}
-      onPaste={handleEditablePaste}
-      onKeyDown={handleEditableKeyDown}
-      onDrop={(e) => {
-        if (e.dataTransfer?.types?.includes(BLOCK_DRAG_MIME)) {
-          e.preventDefault();
-        }
-      }}
-      className={`bidi-plaintext block w-full resize-none overflow-hidden bg-transparent whitespace-pre-wrap break-words text-[15.5px] leading-[1.82] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none ${className}`}
+      className={`textbook-editable-line bidi-plaintext ${className}`}
     />
+  );
+});
+
+function renderCellFormattedText(cell: DocTableCell) {
+  const norm = normalizeBoldRanges(cell.boldRanges, cell.text.length);
+  if (!norm || norm.length === 0) {
+    return cell.text || '\u00A0';
+  }
+  const parts: Array<{ key: string; text: string; bold: boolean }> = [];
+  let cursor = 0;
+  norm.forEach(([s, e], idx) => {
+    if (s > cursor) {
+      parts.push({ key: `p_${idx}`, text: cell.text.slice(cursor, s), bold: false });
+    }
+    parts.push({ key: `b_${idx}`, text: cell.text.slice(s, e), bold: true });
+    cursor = e;
+  });
+  if (cursor < cell.text.length) {
+    parts.push({ key: 'tail', text: cell.text.slice(cursor), bold: false });
+  }
+  return parts.map((p) =>
+    p.bold ? (
+      <strong key={p.key} className="font-semibold text-slate-950 dark:text-white">
+        {p.text}
+      </strong>
+    ) : (
+      <span key={p.key}>{p.text}</span>
+    )
   );
 }
 
+function EditableTableCell({
+  cell,
+  dir,
+  isHeader,
+  alignClass,
+  onCommit,
+}: {
+  cell: DocTableCell;
+  dir: TextDirection;
+  isHeader: boolean;
+  alignClass: string;
+  onCommit: (nextText: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(cell.text);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(cell.text);
+    }
+  }, [cell.text, editing]);
+
+  useLayoutEffect(() => {
+    if (!editing || !textareaRef.current) return;
+    const ta = textareaRef.current;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.max(24, ta.scrollHeight)}px`;
+    ta.focus();
+    const len = ta.value.length;
+    ta.setSelectionRange(len, len);
+  }, [editing]);
+
+  const finishEdit = () => {
+    setEditing(false);
+    if (draft !== cell.text) {
+      onCommit(draft);
+    }
+  };
+
+  if (editing) {
+    return (
+      <textarea
+        ref={textareaRef}
+        dir={dir}
+        value={draft}
+        rows={1}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          e.currentTarget.style.height = 'auto';
+          e.currentTarget.style.height = `${Math.max(24, e.currentTarget.scrollHeight)}px`;
+        }}
+        onBlur={finishEdit}
+        onClick={(e) => e.stopPropagation()}
+        onCopy={(e) => e.stopPropagation()}
+        onCut={(e) => e.stopPropagation()}
+        onPaste={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            finishEdit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setDraft(cell.text);
+            setEditing(false);
+          }
+        }}
+        className={`bidi-plaintext w-full resize-none rounded bg-sky-50/75 dark:bg-sky-950/40 px-1.5 py-0.5 text-[13.5px] sm:text-[14px] leading-relaxed focus:outline-none ring-1 ring-sky-500/60 ${
+          isHeader ? 'font-semibold text-slate-900 dark:text-slate-100' : 'text-slate-800 dark:text-slate-200'
+        } ${alignClass}`}
+      />
+    );
+  }
+
+  return (
+    <div
+      dir={dir}
+      onClick={(e) => {
+        e.stopPropagation();
+        setDraft(cell.text);
+        setEditing(true);
+      }}
+      title="Click to edit cell"
+      className={`bidi-plaintext cursor-text rounded px-1 -mx-1 py-0.5 -my-0.5 hover:bg-sky-50/55 dark:hover:bg-sky-950/30 transition-colors ${alignClass}`}
+    >
+      {renderCellFormattedText(cell)}
+    </div>
+  );
+}
+
+function TextbookDiagramCard({
+  label,
+  content,
+}: {
+  label: string;
+  content: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div
+      contentEditable={false}
+      dir="ltr"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+      className="textbook-curved-box my-2 border-slate-300/90 dark:border-slate-700/85 bg-slate-50/85 dark:bg-slate-950/75 text-slate-900 dark:text-slate-100 overflow-hidden select-text"
+    >
+      <div className="px-3 py-1.5 border-b border-slate-200/80 dark:border-slate-800/90 bg-white/70 dark:bg-slate-900/70 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+        <span className="font-mono font-medium inline-flex items-center gap-1.5">
+          <Workflow className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+          <span>{label}</span>
+        </span>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            navigator.clipboard?.writeText(content);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1400);
+          }}
+          className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+        >
+          {copied ? (
+            <Check className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
+          ) : (
+            <Copy className="w-3.5 h-3.5" />
+          )}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre className="p-3.5 overflow-x-auto text-[12.5px] sm:text-[13px] leading-[1.3] font-mono whitespace-pre text-left">
+        <code>{content}</code>
+      </pre>
+    </div>
+  );
+}
+
+// ============================================================================
+// Progress Shimmer Component
+// ============================================================================
+
 interface TextbookProgressState {
-  kind: 'images' | 'website';
+  kind: 'images' | 'website' | 'document';
   anchorIndex: number;
   current: number;
   total: number;
@@ -700,6 +939,7 @@ function WateryPredictionBlock({ progress }: { progress: TextbookProgressState }
 
   return (
     <div
+      contentEditable={false}
       role="status"
       aria-live="polite"
       data-watery-prediction={progress.kind}
@@ -713,7 +953,6 @@ function WateryPredictionBlock({ progress }: { progress: TextbookProgressState }
         <span>{progress.stageLabel}</span>
       </div>
 
-      {/* Ghostly undulating predicted text ribbons waiting to resolve into crisp prose */}
       <div aria-hidden="true" className="relative z-10 space-y-2.5">
         <div style={waveHeadingStyle} className="watery-predict-heading w-[54%] mb-3" />
         {lineWidths.map((widthClass, idx) => (
@@ -728,6 +967,10 @@ function WateryPredictionBlock({ progress }: { progress: TextbookProgressState }
   );
 }
 
+// ============================================================================
+// Main TextbookTab Component
+// ============================================================================
+
 export function TextbookTab({
   chatId,
   textbook,
@@ -736,26 +979,23 @@ export function TextbookTab({
 }: TextbookTabProps) {
   const initial = useMemo(() => hydrateUnifiedTextbook(textbook), []);
 
-  const [committedBlocks, setCommittedBlocks] = useState<TextbookConvertedBlock[]>(
-    initial.committedBlocks
-  );
-  const [tailText, setTailText] = useState<string>(initial.tailText);
-  const [tailBlockId, setTailBlockId] = useState<string>(initial.tailBlockId);
+  const [docNodes, setDocNodes] = useState<TextbookDocNode[]>(initial.docNodes);
   const [figures, setFigures] = useState<TextbookFigure[]>(initial.figures);
   const [sourcePageCount, setSourcePageCount] = useState<number>(initial.sourcePageCount);
 
   const [saveError, setSaveError] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const [draggingBlockId, setDraggingBlockId] = useState<string | null>(null);
-  const [dragOverBlockId, setDragOverBlockId] = useState<string | null>(null);
-  const [focusBlockId, setFocusBlockId] = useState<string | null>(null);
-  const [editingTextBlockId, setEditingTextBlockId] = useState<string | null>(null);
-  const [selectedFigureBlockId, setSelectedFigureBlockId] = useState<string | null>(null);
-  const [dragOverSlotBlockId, setDragOverSlotBlockId] = useState<string | null>(null);
-  const [activeFigureDrag, setActiveFigureDrag] = useState<ActiveFigureDragState | null>(null);
+  const [selectedFigureId, setSelectedFigureId] = useState<string | null>(null);
+  const [dragOverSlotNodeId, setDragOverSlotNodeId] = useState<string | null>(null);
+  const [activeFigureDrag, setActiveFigureDrag] = useState<ActiveFigureDragState | null>(
+    null
+  );
   const [analyzeProgress, setAnalyzeProgress] = useState<TextbookProgressState | null>(null);
-  const [arrivingBlockStagger, setArrivingBlockStagger] = useState<Record<string, number>>({});
+  const [arrivingNodeStagger, setArrivingNodeStagger] = useState<Record<string, number>>(
+    {}
+  );
   const [analyzeNotice, setAnalyzeNotice] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<TextbookContextMenuState | null>(null);
   const [lightboxFigure, setLightboxFigure] = useState<{
     src: string;
     caption: string;
@@ -766,24 +1006,16 @@ export function TextbookTab({
   const slotFileInputRef = useRef<HTMLInputElement | null>(null);
   const textbookFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingPickerSlotIdRef = useRef<string | null>(null);
-  const editableTextRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
-  const tailEditableRef = useRef<HTMLTextAreaElement | null>(null);
-  const editingTextBlockIdRef = useRef<string | null>(null);
-  editingTextBlockIdRef.current = editingTextBlockId;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const pageSheetRef = useRef<HTMLDivElement | null>(null);
   const flowRootRef = useRef<HTMLDivElement | null>(null);
-  const tailDropZoneRef = useRef<HTMLDivElement | null>(null);
-  const blockRefs = useRef<Record<string, HTMLElement | null>>({});
+  const lineRefs = useRef<Record<string, HTMLElement | null>>({});
+  const nodeRefs = useRef<Record<string, HTMLElement | null>>({});
   const dragFloatingCardRef = useRef<HTMLDivElement | null>(null);
-  const dragPlaceholderRef = useRef<HTMLDivElement | null>(null);
   const activeFigureDragRef = useRef<ActiveFigureDragState | null>(null);
-  const lineTargetsRef = useRef<LineSnapTarget[] | null>(null);
   const restoreScrollTopRef = useRef<number | null>(null);
-  const internalDragRef = useRef(false);
   const suppressFigureClickRef = useRef(false);
-  const pendingFocusCoordsRef = useRef<{ x: number; y: number } | null>(null);
-  const suppressTailBlurCommitRef = useRef(false);
+  const pendingSelectionRef = useRef<TextbookDocSelection | null>(null);
+  const isComposingRef = useRef(false);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const arriveClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -797,45 +1029,50 @@ export function TextbookTab({
   const lastSavedUpdatedAtRef = useRef<number>(textbook.updatedAt);
 
   type TextbookSnapshot = {
-    committedBlocks: TextbookConvertedBlock[];
-    tailText: string;
-    tailBlockId: string;
+    docNodes: TextbookDocNode[];
     figures: TextbookFigure[];
     sourcePageCount: number;
+    selection?: TextbookDocSelection | null;
   };
 
-  const cloneTextbookSnapshot = (snap: TextbookSnapshot): TextbookSnapshot => ({
-    committedBlocks: snap.committedBlocks.map((b) => ({ ...b })),
-    tailText: snap.tailText,
-    tailBlockId: snap.tailBlockId,
+  const cloneSnapshot = (snap: TextbookSnapshot): TextbookSnapshot => ({
+    docNodes: snap.docNodes.map((n) => ({ ...n })),
     figures: snap.figures.map((f) => ({ ...f, image: { ...f.image } })),
     sourcePageCount: snap.sourcePageCount,
+    selection: snap.selection ? { ...snap.selection } : null,
   });
 
-  const areTextbookSnapshotsEqual = (a: TextbookSnapshot, b: TextbookSnapshot): boolean => {
+  const areSnapshotsEqual = (a: TextbookSnapshot, b: TextbookSnapshot): boolean => {
     if (
-      a.tailText !== b.tailText ||
-      a.tailBlockId !== b.tailBlockId ||
       a.sourcePageCount !== b.sourcePageCount ||
-      a.committedBlocks.length !== b.committedBlocks.length ||
+      a.docNodes.length !== b.docNodes.length ||
       a.figures.length !== b.figures.length
     ) {
       return false;
     }
-    for (let i = 0; i < a.committedBlocks.length; i++) {
-      const ba = a.committedBlocks[i];
-      const bb = b.committedBlocks[i];
-      if (
-        ba.id !== bb.id ||
-        ba.type !== bb.type ||
-        ba.content !== bb.content ||
-        ba.caption !== bb.caption ||
-        ba.figureId !== bb.figureId ||
-        ba.figureCode !== bb.figureCode ||
-        ba.widthPct !== bb.widthPct ||
-        ba.align !== bb.align
-      ) {
-        return false;
+    for (let i = 0; i < a.docNodes.length; i++) {
+      const na = a.docNodes[i];
+      const nb = b.docNodes[i];
+      if (na.id !== nb.id || na.kind !== nb.kind) return false;
+      if (na.kind === 'line' && nb.kind === 'line') {
+        if (
+          na.style !== nb.style ||
+          na.indent !== nb.indent ||
+          na.marker !== nb.marker ||
+          na.text !== nb.text ||
+          na.boxVariant !== nb.boxVariant ||
+          !areBoldRangesEqual(na.boldRanges, nb.boldRanges)
+        ) {
+          return false;
+        }
+      } else if (na.kind === 'figure' && nb.kind === 'figure') {
+        if (
+          na.caption !== nb.caption ||
+          na.figureId !== nb.figureId ||
+          na.figureCode !== nb.figureCode
+        ) {
+          return false;
+        }
       }
     }
     for (let i = 0; i < a.figures.length; i++) {
@@ -854,16 +1091,14 @@ export function TextbookTab({
   };
 
   const latestRef = useRef<TextbookSnapshot>({
-    committedBlocks: initial.committedBlocks,
-    tailText: initial.tailText,
-    tailBlockId: initial.tailBlockId,
+    docNodes: initial.docNodes,
     figures: initial.figures,
     sourcePageCount: initial.sourcePageCount,
+    selection: null,
   });
 
-  const historyRef = useRef<UndoHistory<TextbookSnapshot>>(createUndoHistory(60));
+  const historyRef = useRef<UndoHistory<TextbookSnapshot>>(createUndoHistory(80));
   const lastTypingBurstRef = useRef<{
-    key: string;
     kind: 'insert' | 'delete';
     at: number;
   } | null>(null);
@@ -871,15 +1106,14 @@ export function TextbookTab({
   const recordUndoCheckpoint = (
     prevSnapshot: TextbookSnapshot,
     mode: 'immediate' | 'typing',
-    typingKey?: string,
     typingKind: 'insert' | 'delete' = 'insert'
   ) => {
     if (mode === 'immediate') {
       lastTypingBurstRef.current = null;
       historyRef.current = pushUndoSnapshot(
         historyRef.current,
-        cloneTextbookSnapshot(prevSnapshot),
-        areTextbookSnapshotsEqual
+        cloneSnapshot(prevSnapshot),
+        areSnapshotsEqual
       );
       return;
     }
@@ -887,71 +1121,61 @@ export function TextbookTab({
     const prevBurst = lastTypingBurstRef.current;
     const isSameBurst =
       Boolean(prevBurst) &&
-      prevBurst!.key === typingKey &&
       prevBurst!.kind === typingKind &&
-      now - prevBurst!.at < 900;
+      now - prevBurst!.at < 850;
     if (!isSameBurst) {
       historyRef.current = pushUndoSnapshot(
         historyRef.current,
-        cloneTextbookSnapshot(prevSnapshot),
-        areTextbookSnapshotsEqual
+        cloneSnapshot(prevSnapshot),
+        areSnapshotsEqual
       );
     }
-    lastTypingBurstRef.current = { key: typingKey || '', kind: typingKind, at: now };
+    lastTypingBurstRef.current = { kind: typingKind, at: now };
   };
 
+  // Sync external updates when another tab/load changes textbook
   useEffect(() => {
     if (textbook.updatedAt === lastSavedUpdatedAtRef.current) {
       return;
     }
     const hydrated = hydrateUnifiedTextbook(textbook);
-    setCommittedBlocks(hydrated.committedBlocks);
-    setTailText(hydrated.tailText);
-    setTailBlockId(hydrated.tailBlockId);
+    setDocNodes(hydrated.docNodes);
     setFigures(hydrated.figures);
     setSourcePageCount(hydrated.sourcePageCount);
-    setEditingTextBlockId(null);
-    latestRef.current = hydrated;
+    setContextMenu(null);
+    latestRef.current = { ...hydrated, selection: null };
     lastSavedUpdatedAtRef.current = textbook.updatedAt;
   }, [textbook]);
 
   useEffect(() => {
-    if (!focusBlockId) return;
-    setEditingTextBlockId(focusBlockId);
-    const el = editableTextRefs.current[focusBlockId];
-    if (el) {
-      focusEditableAtPointOrEnd(el, pendingFocusCoordsRef.current);
-      pendingFocusCoordsRef.current = null;
-      setFocusBlockId(null);
-    }
-  }, [focusBlockId, committedBlocks, editingTextBlockId]);
-
-  useLayoutEffect(() => {
-    if (!editingTextBlockId) return;
-    const el = editableTextRefs.current[editingTextBlockId];
-    if (el && document.activeElement !== el) {
-      focusEditableAtPointOrEnd(el, pendingFocusCoordsRef.current);
-      pendingFocusCoordsRef.current = null;
-    }
-  }, [editingTextBlockId]);
-
-  useEffect(() => {
-    historyRef.current = createUndoHistory(60);
+    historyRef.current = createUndoHistory(80);
     lastTypingBurstRef.current = null;
-    setSelectedFigureBlockId(null);
-    setEditingTextBlockId(null);
-    pendingFocusCoordsRef.current = null;
+    setSelectedFigureId(null);
+    setContextMenu(null);
     activeFigureDragRef.current = null;
-    lineTargetsRef.current = null;
     setActiveFigureDrag(null);
   }, [chatId]);
 
+  // Restore exact caret/selection after structural React state transitions
+  useLayoutEffect(() => {
+    const targetSel = pendingSelectionRef.current;
+    if (!targetSel) return;
+    pendingSelectionRef.current = null;
+    restoreDomSelectionInCanvas(
+      flowRootRef.current,
+      latestRef.current.docNodes,
+      lineRefs.current,
+      targetSel
+    );
+  });
+
+  // Measure line snap targets on pointer-drag initiation for figures
   useLayoutEffect(() => {
     if (!activeFigureDrag) {
       restoreScrollTopRef.current = null;
       return;
     }
-    if (activeFigureDrag.lineTargets !== null) {
+    if (activeFigureDrag.targets !== null) {
       if (restoreScrollTopRef.current !== null && scrollContainerRef.current) {
         scrollContainerRef.current.scrollTop = restoreScrollTopRef.current;
         restoreScrollTopRef.current = null;
@@ -961,42 +1185,69 @@ export function TextbookTab({
 
     const flowTop =
       flowRootRef.current?.getBoundingClientRect().top ?? activeFigureDrag.startFlowTop;
-    const rawTargets = measureDragBaseLineTargets(
-      activeFigureDrag.baseBlocks,
-      (id) => blockRefs.current[id],
-      activeFigureDrag.startCardTopInFlow + flowTop
-    );
-    const targets = rawTargets.map((t) => ({
-      ...t,
-      lineTop: t.lineTop - flowTop,
-      lineBottom: t.lineBottom - flowTop,
-    }));
-    const initIdx = findInitialLineTargetIndex(targets, activeFigureDrag.startCardTopInFlow);
-    lineTargetsRef.current = targets;
+    const targets: DragNodeSnapTarget[] = [];
+    let lastBottom = activeFigureDrag.startCardTopInFlow;
+
+    activeFigureDrag.baseNodes.forEach((n, idx) => {
+      const el =
+        n.kind === 'line'
+          ? lineRefs.current[n.id] || nodeRefs.current[n.id]
+          : nodeRefs.current[n.id];
+      const rect = el?.getBoundingClientRect();
+      const top = rect ? rect.top - flowTop : lastBottom;
+      const bottom = rect ? rect.bottom - flowTop : top + 28;
+      targets.push({ nodeIndex: idx, top, bottom });
+      lastBottom = Math.max(lastBottom, bottom);
+    });
+
+    targets.push({
+      nodeIndex: activeFigureDrag.baseNodes.length,
+      top: lastBottom,
+      bottom: lastBottom + 48,
+    });
+
+    let initIdx = 0;
+    for (let i = 0; i < targets.length; i++) {
+      if (targets[i].top <= activeFigureDrag.startCardTopInFlow + 4) {
+        initIdx = i;
+      } else {
+        break;
+      }
+    }
+
     restoreScrollTopRef.current = activeFigureDrag.startScrollTop;
     const nextDrag: ActiveFigureDragState = {
       ...activeFigureDrag,
-      lineTargets: targets,
+      targets,
       targetIdx: initIdx,
     };
     activeFigureDragRef.current = nextDrag;
     setActiveFigureDrag(nextDrag);
   }, [activeFigureDrag]);
 
+  // Close context menu on escape, outside pointerdown, or scroll
   useEffect(() => {
-    if (!draggingBlockId) return;
-    const resetDragState = () => {
-      internalDragRef.current = false;
-      setDraggingBlockId(null);
-      setDragOverBlockId(null);
+    if (!contextMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-textbook-context-menu="true"]')) return;
+      setContextMenu(null);
     };
-    window.addEventListener('dragend', resetDragState);
-    window.addEventListener('drop', resetDragState);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    const onScroll = () => setContextMenu(null);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onScroll);
     return () => {
-      window.removeEventListener('dragend', resetDragState);
-      window.removeEventListener('drop', resetDragState);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onScroll);
     };
-  }, [draggingBlockId]);
+  }, [contextMenu]);
 
   useEffect(() => {
     if (!lightboxFigure) return;
@@ -1007,21 +1258,10 @@ export function TextbookTab({
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxFigure]);
 
-  const buildTextbookPayload = (snapshot: typeof latestRef.current): TextbookData => {
+  const buildTextbookPayload = (snapshot: TextbookSnapshot): TextbookData => {
     const normalizedFigures = normalizeTextbookFigureCodes(snapshot.figures);
-    const fullBlocks: TextbookConvertedBlock[] = snapshot.tailText.trim()
-      ? [
-          ...snapshot.committedBlocks,
-          {
-            id: snapshot.tailBlockId,
-            type: 'text',
-            pageNumber: 0,
-            content: snapshot.tailText,
-          },
-        ]
-      : snapshot.committedBlocks;
-
-    const images = buildTextbookImages(normalizedFigures, fullBlocks);
+    const convertedBlocks = docNodesToBlocks(snapshot.docNodes, () => createId('tbb'));
+    const images = buildTextbookImages(normalizedFigures, convertedBlocks);
     const updatedAt = Date.now();
     lastSavedUpdatedAtRef.current = updatedAt;
 
@@ -1029,7 +1269,7 @@ export function TextbookTab({
       title: '',
       body: '',
       images,
-      convertedBlocks: fullBlocks,
+      convertedBlocks,
       convertedFigures: normalizedFigures,
       sourcePageCount: snapshot.sourcePageCount,
       updatedAt,
@@ -1056,7 +1296,7 @@ export function TextbookTab({
   }, [chatId]);
 
   const persistSnapshot = async (
-    snapshot: typeof latestRef.current,
+    snapshot: TextbookSnapshot,
     targetChatId = chatIdRef.current
   ) => {
     pendingSaveRef.current = false;
@@ -1065,7 +1305,7 @@ export function TextbookTab({
     setSaveError(null);
   };
 
-  const scheduleSave = (snapshot: typeof latestRef.current, immediate = false) => {
+  const scheduleSave = (snapshot: TextbookSnapshot, immediate = false) => {
     latestRef.current = snapshot;
     if (timerRef.current) {
       clearTimeout(timerRef.current);
@@ -1092,147 +1332,46 @@ export function TextbookTab({
     }, 500);
   };
 
-  const flushTailTextToCommitted = (snapshot: typeof latestRef.current) => {
-    if (!snapshot.tailText.trim()) {
-      return {
-        blocks: [...snapshot.committedBlocks],
-        tailText: '',
-        tailBlockId: snapshot.tailBlockId,
-      };
+  const commitDocUpdate = (
+    nextNodes: TextbookDocNode[],
+    nextSel: TextbookDocSelection | null,
+    options?: {
+      undoMode?: 'immediate' | 'typing' | 'none';
+      typingKind?: 'insert' | 'delete';
+      immediateSave?: boolean;
+      nextFigures?: TextbookFigure[];
+      nextSourcePageCount?: number;
     }
-    const tailParagraphs = splitMarkdownIntoParagraphs(snapshot.tailText);
-    const tailBlocks: TextbookConvertedBlock[] = tailParagraphs.map((p, idx) => ({
-      id: idx === 0 ? snapshot.tailBlockId : createId('tbb'),
-      type: 'text',
-      pageNumber: 0,
-      content: p,
-    }));
-    return {
-      blocks: [...snapshot.committedBlocks, ...tailBlocks],
-      tailText: '',
-      tailBlockId: createId('tbb'),
-    };
-  };
-
-  const appendPlainText = (rawText: string) => {
+  ) => {
     const cur = latestRef.current;
-    recordUndoCheckpoint(cur, 'immediate');
-    const newId = createId('tbb');
-    const result = appendDroppedTextToTextbook(
-      cur.committedBlocks,
-      cur.tailText,
-      rawText,
-      cur.tailBlockId,
-      newId
-    );
-    const normalizedCommitted = normalizeBlocksToParagraphs(
-      result.committedBlocks,
-      () => createId('tbb'),
-      true
-    );
-    const nextSnapshot = {
-      ...cur,
-      committedBlocks: normalizedCommitted,
-      tailText: result.tailText,
-      tailBlockId: result.addedBlockId ? createId('tbb') : cur.tailBlockId,
+    const undoMode = options?.undoMode ?? 'immediate';
+    if (undoMode !== 'none') {
+      recordUndoCheckpoint(cur, undoMode, options?.typingKind ?? 'insert');
+    }
+    const cleanedNodes = ensureEditableDocNodes(nextNodes, () => createId('tbb'));
+    if (nextSel) {
+      pendingSelectionRef.current = nextSel;
+    }
+    const nextSnapshot: TextbookSnapshot = {
+      docNodes: cleanedNodes,
+      figures: options?.nextFigures ?? cur.figures,
+      sourcePageCount: options?.nextSourcePageCount ?? cur.sourcePageCount,
+      selection: nextSel,
     };
-    setCommittedBlocks(nextSnapshot.committedBlocks);
-    setTailText(nextSnapshot.tailText);
-    setTailBlockId(nextSnapshot.tailBlockId);
-    scheduleSave(nextSnapshot, true);
+    setDocNodes(cleanedNodes);
+    if (options?.nextFigures) setFigures(options.nextFigures);
+    if (options?.nextSourcePageCount !== undefined) {
+      setSourcePageCount(options.nextSourcePageCount);
+    }
+    scheduleSave(nextSnapshot, Boolean(options?.immediateSave));
   };
 
-  const commitTailTextToBlocks = () => {
-    if (suppressTailBlurCommitRef.current || analyzeProgress !== null) return;
-    const cur = latestRef.current;
-    const domVal = readEditableElementText(tailEditableRef.current) ?? cur.tailText;
-    if (!domVal.trim()) {
-      if (cur.tailText !== '') {
-        recordUndoCheckpoint(cur, 'immediate');
-        if (tailEditableRef.current) {
-          tailEditableRef.current.value = '';
-        }
-        setTailText('');
-        scheduleSave({ ...cur, tailText: '' }, false);
-      }
-      return;
-    }
-    recordUndoCheckpoint(cur, 'immediate');
-    const flushed = flushTailTextToCommitted({ ...cur, tailText: domVal });
-    const nextSnapshot = {
-      ...cur,
-      committedBlocks: mergeSplitTableBlocks(flushed.blocks),
-      tailText: flushed.tailText,
-      tailBlockId: flushed.tailBlockId,
-    };
-    if (tailEditableRef.current) {
-      tailEditableRef.current.value = '';
-    }
-    setCommittedBlocks(nextSnapshot.committedBlocks);
-    setTailText(nextSnapshot.tailText);
-    setTailBlockId(nextSnapshot.tailBlockId);
-    scheduleSave(nextSnapshot, true);
-  };
-
-  const finishEditingTextBlock = (blockId: string, overrideText?: string) => {
-    if (editingTextBlockIdRef.current !== blockId) {
-      return;
-    }
-    editingTextBlockIdRef.current = null;
-    const cur = latestRef.current;
-    const idx = cur.committedBlocks.findIndex((b) => b.id === blockId && b.type === 'text');
-    if (idx === -1) {
-      setEditingTextBlockId((prev) => (prev === blockId ? null : prev));
-      return;
-    }
-
-    const domEl = editableTextRefs.current[blockId];
-    const rawContent =
-      overrideText ??
-      readEditableElementText(domEl) ??
-      cur.committedBlocks[idx].content ??
-      '';
-
-    const targetBlock = cur.committedBlocks[idx];
-    const prevRaw = targetBlock.content ?? '';
-    const paragraphs = splitMarkdownIntoParagraphs(rawContent);
-    let nextBlocks = [...cur.committedBlocks];
-
-    if (paragraphs.length === 0) {
-      nextBlocks.splice(idx, 1);
-    } else {
-      const replacement: TextbookConvertedBlock[] = paragraphs.map((p, pIdx) => ({
-        ...targetBlock,
-        id: pIdx === 0 ? targetBlock.id : createId('tbb'),
-        content: p,
-      }));
-      nextBlocks.splice(idx, 1, ...replacement);
-    }
-
-    if (rawContent.includes('|') || prevRaw.includes('|')) {
-      nextBlocks = mergeSplitTableBlocks(nextBlocks);
-    }
-
-    const unchanged =
-      nextBlocks.length === cur.committedBlocks.length &&
-      nextBlocks[idx]?.content === prevRaw;
-
-    if (!unchanged && !(paragraphs.length === 0 && !prevRaw.trim())) {
-      recordUndoCheckpoint(cur, 'immediate');
-    }
-    setEditingTextBlockId((prev) => (prev === blockId ? null : prev));
-    if (!unchanged) {
-      setCommittedBlocks(nextBlocks);
-      scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-    }
-  };
-
-  const markBlocksAsMaterializing = (blockIds: string[]) => {
-    if (blockIds.length === 0) return;
-    setArrivingBlockStagger((prev) => {
+  const markNodesAsMaterializing = (nodeIds: string[]) => {
+    if (nodeIds.length === 0) return;
+    setArrivingNodeStagger((prev) => {
       const next = { ...prev };
-      blockIds.forEach((id, idx) => {
-        next[id] = idx;
+      nodeIds.forEach((id, idx) => {
+        next[id] = Math.min(idx, 18);
       });
       return next;
     });
@@ -1241,144 +1380,300 @@ export function TextbookTab({
     }
     arriveClearTimerRef.current = setTimeout(() => {
       arriveClearTimerRef.current = null;
-      setArrivingBlockStagger({});
-    }, 1500);
+      setArrivingNodeStagger({});
+    }, 1400);
   };
 
-  const prepareInsertionAnchor = (insertAnchor?: { blockId: string; offset?: number }) => {
-    const curSnap = latestRef.current;
-    recordUndoCheckpoint(curSnap, 'immediate');
-    let runningBlocks: TextbookConvertedBlock[] = [...curSnap.committedBlocks];
-    let nextTailText = curSnap.tailText;
-    let nextTailBlockId = curSnap.tailBlockId;
-    let insertCursor = runningBlocks.length;
+  const getCurrentOrEndSelection = (): TextbookDocSelection => {
+    const nodes = latestRef.current.docNodes;
+    const domSel = readDomSelectionFromCanvas(
+      flowRootRef.current,
+      nodes,
+      lineRefs.current
+    );
+    if (domSel) return domSel;
+    const bounds = getAllLineBounds(nodes);
+    if (bounds) {
+      return {
+        startLineIdx: bounds.lastIdx,
+        startOffset: bounds.lastLen,
+        endLineIdx: bounds.lastIdx,
+        endOffset: bounds.lastLen,
+      };
+    }
+    return { startLineIdx: 0, startOffset: 0, endLineIdx: 0, endOffset: 0 };
+  };
 
-    if (insertAnchor && insertAnchor.blockId === curSnap.tailBlockId) {
-      const rawTail = curSnap.tailText;
-      const splitAt =
-        typeof insertAnchor.offset === 'number'
-          ? Math.max(0, Math.min(rawTail.length, insertAnchor.offset))
-          : rawTail.length;
-      const beforeTail = rawTail.slice(0, splitAt).trimEnd();
-      const afterTail = rawTail.slice(splitAt).trimStart();
-      if (beforeTail) {
-        for (const p of splitMarkdownIntoParagraphs(beforeTail)) {
-          runningBlocks.push({
-            id: runningBlocks.length === curSnap.committedBlocks.length ? curSnap.tailBlockId : createId('tbb'),
-            type: 'text',
-            pageNumber: 0,
-            content: p,
-          });
+  const applyHistorySnapshot = (target: TextbookSnapshot) => {
+    const cloned = cloneSnapshot(target);
+    lastTypingBurstRef.current = null;
+    setSelectedFigureId(null);
+    setContextMenu(null);
+    if (cloned.selection) {
+      pendingSelectionRef.current = cloned.selection;
+    }
+    setDocNodes(cloned.docNodes);
+    setFigures(cloned.figures);
+    setSourcePageCount(cloned.sourcePageCount);
+    latestRef.current = cloned;
+    scheduleSave(cloned, true);
+  };
+
+  const handleUndo = () => {
+    if (analyzeProgress !== null) return;
+    const cur = {
+      ...latestRef.current,
+      selection: readDomSelectionFromCanvas(
+        flowRootRef.current,
+        latestRef.current.docNodes,
+        lineRefs.current
+      ),
+    };
+    let res = stepUndo(historyRef.current, cloneSnapshot(cur));
+    while (res && areSnapshotsEqual(res.nextState, cur)) {
+      res = stepUndo(res.history, cloneSnapshot(cur));
+    }
+    if (!res) return;
+    historyRef.current = res.history;
+    applyHistorySnapshot(res.nextState);
+  };
+
+  const handleRedo = () => {
+    if (analyzeProgress !== null) return;
+    const cur = {
+      ...latestRef.current,
+      selection: readDomSelectionFromCanvas(
+        flowRootRef.current,
+        latestRef.current.docNodes,
+        lineRefs.current
+      ),
+    };
+    let res = stepRedo(historyRef.current, cloneSnapshot(cur));
+    while (res && areSnapshotsEqual(res.nextState, cur)) {
+      res = stepRedo(res.history, cloneSnapshot(cur));
+    }
+    if (!res) return;
+    historyRef.current = res.history;
+    applyHistorySnapshot(res.nextState);
+  };
+
+  const undoRef = useRef(handleUndo);
+  undoRef.current = handleUndo;
+  const redoRef = useRef(handleRedo);
+  redoRef.current = handleRedo;
+
+  useEffect(() => {
+    const onGlobalUndoRedo = (e: KeyboardEvent) => {
+      if (lightboxFigure) return;
+      const undoPressed = isUndoShortcut(e);
+      const redoPressed = !undoPressed && isRedoShortcut(e);
+      if (!undoPressed && !redoPressed) return;
+
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        const isOurSection = sectionRef.current?.contains(active);
+        const tag = active.tagName;
+        const isCaptionInput =
+          tag === 'INPUT' && Boolean(active.closest('figure'));
+        if (isCaptionInput) return;
+        if (!isOurSection && (tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable)) {
+          return;
         }
-        nextTailBlockId = createId('tbb');
       }
-      nextTailText = afterTail;
-      insertCursor = runningBlocks.length;
-    } else if (insertAnchor) {
-      const targetIdx = runningBlocks.findIndex(
-        (b) => b.id === insertAnchor.blockId && b.type === 'text'
-      );
-      if (targetIdx !== -1) {
-        const targetBlock = runningBlocks[targetIdx];
-        const rawBlockText = targetBlock.content ?? '';
-        const splitAt =
-          typeof insertAnchor.offset === 'number'
-            ? Math.max(0, Math.min(rawBlockText.length, insertAnchor.offset))
-            : rawBlockText.length;
-        const beforePart = rawBlockText.slice(0, splitAt).trimEnd();
-        const afterPart = rawBlockText.slice(splitAt).trimStart();
-        if (!beforePart) {
-          insertCursor = targetIdx;
-        } else if (!afterPart) {
-          insertCursor = targetIdx + 1;
-        } else {
-          runningBlocks.splice(
-            targetIdx,
-            1,
-            { ...targetBlock, content: beforePart },
-            {
-              id: createId('tbb'),
-              type: 'text',
-              pageNumber: targetBlock.pageNumber,
-              content: afterPart,
-            }
-          );
-          insertCursor = targetIdx + 1;
-        }
-      } else {
-        const flushed = flushTailTextToCommitted(curSnap);
-        runningBlocks = [...flushed.blocks];
-        nextTailText = flushed.tailText;
-        nextTailBlockId = flushed.tailBlockId;
-        insertCursor = runningBlocks.length;
+
+      if (undoPressed) {
+        if (historyRef.current.past.length === 0) return;
+        e.preventDefault();
+        undoRef.current();
+      } else if (redoPressed) {
+        if (historyRef.current.future.length === 0) return;
+        e.preventDefault();
+        redoRef.current();
       }
-    } else {
-      const flushed = flushTailTextToCommitted(curSnap);
-      runningBlocks = [...flushed.blocks];
-      nextTailText = flushed.tailText;
-      nextTailBlockId = flushed.tailBlockId;
-      insertCursor = runningBlocks.length;
+    };
+    window.addEventListener('keydown', onGlobalUndoRedo);
+    return () => window.removeEventListener('keydown', onGlobalUndoRedo);
+  }, [lightboxFigure]);
+
+  // ============================================================================
+  // File, URL, & Text Ingestion (Single-Step for .docx & .txt, Page-by-Page for PDF)
+  // ============================================================================
+
+  const spliceIncomingBlocksAtSelection = (
+    baseNodes: TextbookDocNode[],
+    sel: TextbookDocSelection,
+    incomingBlocks: TextbookConvertedBlock[],
+    afterBlocksOut?: { insertedIds: string[] }
+  ): TextbookDocNode[] => {
+    const incomingNodes = blocksToDocNodes(incomingBlocks, () => createId('tbb'));
+    if (afterBlocksOut) {
+      afterBlocksOut.insertedIds = incomingNodes.map((n) => n.id);
     }
 
-    const existingFigures = [...curSnap.figures];
-    const runningPageCount = curSnap.sourcePageCount;
+    const cleared = deleteDocSelection(baseNodes, sel, () => createId('tbb'));
+    const curNodes = [...cleared.nodes];
+    const lineIdx = cleared.selection.startLineIdx;
+    const offset = cleared.selection.startOffset;
+    const target = curNodes[lineIdx];
 
-    setCommittedBlocks(runningBlocks);
-    setTailText(nextTailText);
-    setTailBlockId(nextTailBlockId);
-    latestRef.current = {
-      committedBlocks: runningBlocks,
-      tailText: nextTailText,
-      tailBlockId: nextTailBlockId,
-      figures: existingFigures,
-      sourcePageCount: runningPageCount,
-    };
+    if (!target || target.kind !== 'line') {
+      return recomputeListMarkers([...curNodes, ...incomingNodes]);
+    }
+
+    const before = target.text.slice(0, offset).trimEnd();
+    const after = target.text.slice(offset).trimStart();
+
+    const replacement: TextbookDocNode[] = [];
+    if (before) {
+      replacement.push({ ...target, text: before });
+    }
+    replacement.push(...incomingNodes);
+    if (after) {
+      replacement.push({
+        kind: 'line',
+        id: createId('tbb'),
+        style: 'normal',
+        indent: target.indent,
+        text: after,
+      });
+    }
+
+    curNodes.splice(lineIdx, 1, ...replacement);
+    return recomputeListMarkers(ensureEditableDocNodes(curNodes, () => createId('tbb')));
+  };
+
+  const runAiTextbookFormatFix = async (
+    blocksToFix: TextbookConvertedBlock[],
+    anchorIdx: number,
+    beforeBlocksForContext: TextbookConvertedBlock[],
+    options?: { singleStep?: boolean; stageLabel?: string }
+  ): Promise<{ fixedBlocks: TextbookConvertedBlock[]; errorMessage?: string }> => {
+    const { markdown: packageMarkdown, figureMap } =
+      serializeTextbookPackageForFormatFix(blocksToFix);
+    let fixedMarkdown = '';
+    let formatErrorMessage: string | undefined;
+
+    if (packageMarkdown.trim()) {
+      const isSingleStep = Boolean(options?.singleStep);
+      // Use reliable 14k char chunks internally even in singleStep UI mode so huge .docx/.txt files never hit Gemini output truncation
+      const chunks = chunkMarkdownForFormatFix(packageMarkdown, isSingleStep ? 14000 : 18000);
+      const baseContext = extractTextbookContextHint(beforeBlocksForContext);
+
+      if (isSingleStep) {
+        setAnalyzeProgress({
+          kind: 'document',
+          anchorIndex: anchorIdx,
+          current: 1,
+          total: 1,
+          stageLabel: options?.stageLabel || 'scanning document',
+        });
+
+        const fixedParts = new Array<string>(chunks.length);
+        const CONCURRENCY = 3;
+        for (let batchStart = 0; batchStart < chunks.length; batchStart += CONCURRENCY) {
+          const batch = chunks.slice(batchStart, batchStart + CONCURRENCY);
+          await Promise.all(
+            batch.map(async (chunkText, localIdx) => {
+              const globalIdx = batchStart + localIdx;
+              const chunkContext =
+                globalIdx === 0
+                  ? baseContext || undefined
+                  : chunks[globalIdx - 1].slice(-900) || undefined;
+              try {
+                const fixedRes = await talkApi.fixTextbookFormat({
+                  markdown: chunkText,
+                  precedingContext: chunkContext,
+                  model: geminiModelRef.current,
+                });
+                fixedParts[globalIdx] = (fixedRes.markdown || chunkText).trim();
+              } catch (err) {
+                formatErrorMessage =
+                  formatErrorMessage ||
+                  (err instanceof Error ? err.message : 'AI formatting could not complete.');
+                fixedParts[globalIdx] = chunkText.trim();
+              }
+            })
+          );
+        }
+        fixedMarkdown = fixedParts.filter(Boolean).join('\n\n').trim();
+      } else {
+        const fixedParts: string[] = [];
+        let prevChunkContext = baseContext;
+
+        for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+          setAnalyzeProgress({
+            kind: 'images',
+            anchorIndex: anchorIdx,
+            current: cIdx + 1,
+            total: Math.max(1, chunks.length),
+            stageLabel:
+              chunks.length > 1
+                ? `fixing the format ${cIdx + 1}/${chunks.length}`
+                : options?.stageLabel || 'fixing the format',
+          });
+          try {
+            const fixedRes = await talkApi.fixTextbookFormat({
+              markdown: chunks[cIdx],
+              precedingContext: prevChunkContext || undefined,
+              model: geminiModelRef.current,
+            });
+            const part = (fixedRes.markdown || chunks[cIdx]).trim();
+            fixedParts.push(part);
+            prevChunkContext = part.slice(-1000);
+          } catch (err) {
+            formatErrorMessage =
+              formatErrorMessage ||
+              (err instanceof Error ? err.message : 'AI formatting could not complete.');
+            fixedParts.push(chunks[cIdx]);
+            prevChunkContext = chunks[cIdx].slice(-1000);
+          }
+        }
+        if (!formatErrorMessage || fixedParts.length > 0) {
+          fixedMarkdown = fixedParts.join('\n\n').trim();
+        }
+      }
+    }
 
     return {
-      runningBlocks,
-      nextTailText,
-      nextTailBlockId,
-      insertCursor,
-      existingFigures,
-      runningPageCount,
+      fixedBlocks: restoreTextbookPackageFromFormatFix(
+        fixedMarkdown,
+        blocksToFix,
+        figureMap,
+        () => createId('tbb')
+      ),
+      errorMessage: formatErrorMessage,
     };
   };
 
-  /**
-   * Scrapes one or more pasted/dropped website URLs via Tavily Extract + reader-mode formatting
-   * and inserts clean body text + subtitled figure placeholder boxes at the cursor position.
-   */
   const processWebsiteUrls = async (
     urls: string[],
-    insertAnchor?: { blockId: string; offset?: number }
+    selectionOverride?: TextbookDocSelection
   ) => {
     if (urls.length === 0 || analyzeProgress) return;
-
-    suppressTailBlurCommitRef.current = true;
-    setEditingTextBlockId(null);
     setAnalyzeNotice(null);
+    setContextMenu(null);
 
-    const anchorState = prepareInsertionAnchor(insertAnchor);
-    let runningBlocks = anchorState.runningBlocks;
-    const { nextTailText, nextTailBlockId, existingFigures } = anchorState;
-    let insertCursor = anchorState.insertCursor;
-    let runningPageCount = anchorState.runningPageCount;
+    const sel = selectionOverride ?? getCurrentOrEndSelection();
+    const cur = cloneSnapshot(latestRef.current);
+    recordUndoCheckpoint(cur, 'immediate');
 
-    const initialBeforeBlocks = anchorState.runningBlocks.slice(0, anchorState.insertCursor);
-    const initialAfterBlocks = anchorState.runningBlocks.slice(anchorState.insertCursor);
+    let runningPageCount = cur.sourcePageCount;
+    const contextBlocks = docNodesToBlocks(cur.docNodes.slice(0, sel.startLineIdx + 1), () =>
+      createId('tbb')
+    );
 
     setAnalyzeProgress({
       kind: 'website',
-      anchorIndex: insertCursor,
+      anchorIndex: sel.startLineIdx,
       current: 1,
       total: urls.length,
-      stageLabel: `scanning 1/${urls.length}`,
+      stageLabel: urls.length > 1 ? `scanning 1/${urls.length}` : 'scanning article',
     });
 
     try {
       const response = await talkApi.scrapeTextbookUrls({
         urls,
-        documentContext: extractTextbookContextHint(runningBlocks) || undefined,
+        documentContext: extractTextbookContextHint(contextBlocks) || undefined,
         model: geminiModelRef.current,
       });
 
@@ -1398,6 +1693,7 @@ export function TextbookTab({
           }
           return mapped;
         };
+
         for (const rawBlock of page.blocks || []) {
           const mappedBoxId = resolvePageBoxId(rawBlock.boxId);
           if (rawBlock.type === 'figure') {
@@ -1414,16 +1710,14 @@ export function TextbookTab({
             continue;
           }
           if (rawBlock.type === 'text' && rawBlock.content?.trim()) {
-            for (const paragraph of splitMarkdownIntoParagraphs(rawBlock.content)) {
-              pageBlocks.push({
-                id: createId('tbb'),
-                type: 'text',
-                pageNumber: nextPageNumber,
-                content: paragraph,
-                ...(mappedBoxId ? { boxId: mappedBoxId } : {}),
-                ...(rawBlock.boxVariant ? { boxVariant: rawBlock.boxVariant } : {}),
-              });
-            }
+            pageBlocks.push({
+              id: createId('tbb'),
+              type: 'text',
+              pageNumber: nextPageNumber,
+              content: rawBlock.content.trim(),
+              ...(mappedBoxId ? { boxId: mappedBoxId } : {}),
+              ...(rawBlock.boxVariant ? { boxVariant: rawBlock.boxVariant } : {}),
+            });
           }
         }
         if (pageBlocks.length > 0) {
@@ -1433,98 +1727,57 @@ export function TextbookTab({
       }
 
       if (incomingBlocks.length > 0) {
-        setAnalyzeProgress({
-          kind: 'website',
-          anchorIndex: insertCursor,
-          current: urls.length,
-          total: urls.length,
-          stageLabel: 'fixing the format',
-        });
-
-        const { markdown: packageMarkdown, figureMap } =
-          serializeTextbookPackageForFormatFix(incomingBlocks);
-        let fixedMarkdown = '';
-        if (packageMarkdown.trim()) {
-          try {
-            const fixedRes = await talkApi.fixTextbookFormat({
-              markdown: packageMarkdown,
-              precedingContext: extractTextbookContextHint(initialBeforeBlocks) || undefined,
-              model: geminiModelRef.current,
-            });
-            fixedMarkdown = fixedRes.markdown || '';
-          } catch {
-            fixedMarkdown = '';
-          }
-        }
-
-        const fixedPackageBlocks = restoreTextbookPackageFromFormatFix(
-          fixedMarkdown,
+        const { fixedBlocks } = await runAiTextbookFormatFix(
           incomingBlocks,
-          figureMap,
-          () => createId('tbb')
+          sel.startLineIdx,
+          contextBlocks,
+          { singleStep: true, stageLabel: 'formatting article' }
         );
-
-        const prevContentById = new Map(runningBlocks.map((b) => [b.id, b.content]));
-        if (initialAfterBlocks.length === 0) {
-          runningBlocks = dedupeAdjacentFigureCaptions(
-            normalizeTextbookHeadingHierarchy(
-              normalizeBlocksToParagraphs(
-                mergeContinuousTextbookBlocks([...initialBeforeBlocks, ...fixedPackageBlocks]),
-                () => createId('tbb'),
-                true
-              )
-            )
-          );
-          insertCursor = runningBlocks.length;
-        } else {
-          runningBlocks = dedupeAdjacentFigureCaptions([
-            ...initialBeforeBlocks,
-            ...fixedPackageBlocks,
-            ...initialAfterBlocks,
-          ]);
-          insertCursor = initialBeforeBlocks.length + fixedPackageBlocks.length;
-        }
-
-        const materializedIds = runningBlocks
-          .filter((b) => !prevContentById.has(b.id) || prevContentById.get(b.id) !== b.content)
-          .map((b) => b.id);
-        markBlocksAsMaterializing(materializedIds);
-
-        const nextSnapshot = {
-          committedBlocks: runningBlocks,
-          tailText: nextTailText,
-          tailBlockId: nextTailBlockId,
-          figures: existingFigures,
+        const normalizedFixed = dedupeAdjacentFigureCaptions(
+          normalizeTextbookHeadingHierarchy(mergeContinuousTextbookBlocks(fixedBlocks))
+        );
+        const outMeta = { insertedIds: [] as string[] };
+        const nextNodes = spliceIncomingBlocksAtSelection(
+          cur.docNodes,
+          sel,
+          normalizedFixed,
+          outMeta
+        );
+        markNodesAsMaterializing(outMeta.insertedIds);
+        const nextSnap: TextbookSnapshot = {
+          docNodes: nextNodes,
+          figures: cur.figures,
           sourcePageCount: runningPageCount,
+          selection: null,
         };
-        setCommittedBlocks(runningBlocks);
+        setDocNodes(nextNodes);
         setSourcePageCount(runningPageCount);
-        latestRef.current = nextSnapshot;
-        await persistSnapshot(nextSnapshot);
+        latestRef.current = nextSnap;
+        await persistSnapshot(nextSnap);
       } else {
         setAnalyzeNotice('No readable article content was found at that URL.');
       }
 
       if (response.failed && response.failed.length > 0) {
-        setAnalyzeNotice(`Could not scrape ${response.failed[0].url}: ${response.failed[0].error}`);
+        setAnalyzeNotice(
+          `Could not scrape ${response.failed[0].url}: ${response.failed[0].error}`
+        );
       }
     } catch (err) {
       setAnalyzeNotice((err as Error).message || 'Could not scrape that website URL.');
     } finally {
-      suppressTailBlurCommitRef.current = false;
       setAnalyzeProgress(null);
     }
   };
 
   /**
-   * Unified ingestion for dropped, pasted, or selected files:
-   * - Plain text (.txt/.md/.rtf/code) and Word (.docx) extract cleanly into editable formatted blocks (+ embedded figures for .docx)
-   * - Every image format is normalized and scanned via the 3-phase vision pipeline
-   * - PDFs are rendered page-by-page as images and processed through the exact same scan -> understand -> convert -> fix-format pipeline
+   * Unified ingestion:
+   * - Plain text (.txt/.md/.rtf) & Word (.docx): SINGLE-STEP scan & connected text flow
+   * - PDFs & images: page-by-page visual extraction -> holistic format -> unified connected canvas
    */
   const processDroppedFiles = async (
     fileList: FileList | File[],
-    insertAnchor?: { blockId: string; offset?: number }
+    selectionOverride?: TextbookDocSelection
   ) => {
     const allFiles = Array.from(fileList);
     if (allFiles.length === 0 || analyzeProgress) return;
@@ -1583,22 +1836,25 @@ export function TextbookTab({
       return;
     }
 
-    suppressTailBlurCommitRef.current = true;
-    setEditingTextBlockId(null);
+    setContextMenu(null);
     setAnalyzeNotice(null);
 
-    const anchorState = prepareInsertionAnchor(insertAnchor);
-    let runningBlocks = anchorState.runningBlocks;
-    const { nextTailText, nextTailBlockId } = anchorState;
-    let existingFigures = [...anchorState.existingFigures];
-    let insertCursor = anchorState.insertCursor;
-    let runningPageCount = anchorState.runningPageCount;
-    let initialBeforeBlocks = anchorState.runningBlocks.slice(0, anchorState.insertCursor);
-    const initialAfterBlocks = anchorState.runningBlocks.slice(anchorState.insertCursor);
+    const sel = selectionOverride ?? getCurrentOrEndSelection();
+    const cur = cloneSnapshot(latestRef.current);
+    recordUndoCheckpoint(cur, 'immediate');
+
+    let runningNodes = [...cur.docNodes];
+    let existingFigures = [...cur.figures];
+    let runningPageCount = cur.sourcePageCount;
+    let activeSel = sel;
+
+    const contextBefore = docNodesToBlocks(runningNodes.slice(0, sel.startLineIdx + 1), () =>
+      createId('tbb')
+    );
 
     const insertedDocBlocks: TextbookConvertedBlock[] = [];
 
-    // 1) Extract any plain-text / RTF / Word (.docx) files into formatted blocks
+    // 1) Continuous .docx & .txt files -> SINGLE-STEP connected extraction (no page/chunk splitting)
     if (hasDocFiles) {
       const docFilesSorted = sortImageFilesNaturally([...plainTextFiles, ...docxFiles]);
       for (const df of docFilesSorted) {
@@ -1647,65 +1903,48 @@ export function TextbookTab({
               }
             }
 
+            // Keep continuous prose connected — split ONLY on embedded figure markers
+            const md = unwrapSoftWrappedMarkdownLines(extracted.markdown || '');
             const markerRe = /\[\[(DOCX_IMG_\d+)\]\]/g;
-            const rawSections = extracted.markdown
-              ? splitMarkdownIntoParagraphs(extracted.markdown)
-              : [];
-
-            for (const section of rawSections) {
-              markerRe.lastIndex = 0;
-              if (!markerRe.test(section)) {
+            let cursor = 0;
+            let m: RegExpExecArray | null;
+            while ((m = markerRe.exec(md)) !== null) {
+              const before = md.slice(cursor, m.index).trim();
+              if (before) {
                 insertedDocBlocks.push({
                   id: createId('tbb'),
                   type: 'text',
                   pageNumber: 0,
-                  content: section,
-                });
-                continue;
-              }
-
-              markerRe.lastIndex = 0;
-              let cursor = 0;
-              let m: RegExpExecArray | null;
-              while ((m = markerRe.exec(section)) !== null) {
-                const before = section.slice(cursor, m.index).trim();
-                if (before) {
-                  insertedDocBlocks.push({
-                    id: createId('tbb'),
-                    type: 'text',
-                    pageNumber: 0,
-                    content: before,
-                  });
-                }
-                const placeholder = `[[${m[1]}]]`;
-                const fig = docxFigByPlaceholder.get(placeholder);
-                const assignedCode = fig
-                  ? existingFigures.find((f) => f.id === fig.id)?.code || fig.code
-                  : undefined;
-                insertedDocBlocks.push({
-                  id: createId('tbb'),
-                  type: 'figure',
-                  pageNumber: 0,
-                  ...(fig ? { figureId: fig.id, figureCode: assignedCode } : {}),
-                  caption: fig?.caption || '',
-                  align: 'full',
-                  widthPct: 100,
-                });
-                cursor = m.index + m[0].length;
-              }
-              const after = section.slice(cursor).trim();
-              if (after) {
-                insertedDocBlocks.push({
-                  id: createId('tbb'),
-                  type: 'text',
-                  pageNumber: 0,
-                  content: after,
+                  content: before,
                 });
               }
+              const placeholder = `[[${m[1]}]]`;
+              const fig = docxFigByPlaceholder.get(placeholder);
+              const assignedCode = fig
+                ? existingFigures.find((f) => f.id === fig.id)?.code || fig.code
+                : undefined;
+              insertedDocBlocks.push({
+                id: createId('tbb'),
+                type: 'figure',
+                pageNumber: 0,
+                ...(fig ? { figureId: fig.id, figureCode: assignedCode } : {}),
+                caption: fig?.caption || '',
+                align: 'full',
+                widthPct: 100,
+              });
+              cursor = m.index + m[0].length;
+            }
+            const after = md.slice(cursor).trim();
+            if (after) {
+              insertedDocBlocks.push({
+                id: createId('tbb'),
+                type: 'text',
+                pageNumber: 0,
+                content: after,
+              });
             }
 
-            // If document contained images without text sections
-            if (rawSections.length === 0 && extracted.images.length > 0) {
+            if (!md.trim() && extracted.images.length > 0) {
               for (const emb of extracted.images) {
                 const fig = docxFigByPlaceholder.get(emb.placeholder);
                 const assignedCode = fig
@@ -1723,19 +1962,18 @@ export function TextbookTab({
               }
             }
           } else {
-            const txt = await readPlainTextDocument(df);
+            const rawTxt = await readPlainTextDocument(df);
+            const txt = unwrapSoftWrappedMarkdownLines(rawTxt);
             if (!txt.trim()) {
               failedMessages.push(`"${df.name}" is empty.`);
               continue;
             }
-            for (const para of splitMarkdownIntoParagraphs(txt)) {
-              insertedDocBlocks.push({
-                id: createId('tbb'),
-                type: 'text',
-                pageNumber: 0,
-                content: para,
-              });
-            }
+            insertedDocBlocks.push({
+              id: createId('tbb'),
+              type: 'text',
+              pageNumber: 0,
+              content: txt.trim(),
+            });
           }
         } catch (err) {
           failedMessages.push(
@@ -1747,78 +1985,21 @@ export function TextbookTab({
       }
     }
 
-    const runAiTextbookFormatFix = async (
-      blocksToFix: TextbookConvertedBlock[],
-      anchorIdx: number,
-      beforeBlocksForContext: TextbookConvertedBlock[]
-    ): Promise<{ fixedBlocks: TextbookConvertedBlock[]; errorMessage?: string }> => {
-      const { markdown: packageMarkdown, figureMap } =
-        serializeTextbookPackageForFormatFix(blocksToFix);
-      let fixedMarkdown = '';
-      let formatErrorMessage: string | undefined;
-
-      if (packageMarkdown.trim()) {
-        const chunks = chunkMarkdownForFormatFix(packageMarkdown, 18000);
-        const fixedParts: string[] = [];
-        let prevChunkContext = extractTextbookContextHint(beforeBlocksForContext);
-        for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-          setAnalyzeProgress({
-            kind: 'images',
-            anchorIndex: anchorIdx,
-            current: cIdx + 1,
-            total: Math.max(1, chunks.length),
-            stageLabel:
-              chunks.length > 1
-                ? `fixing the format ${cIdx + 1}/${chunks.length}`
-                : 'fixing the format',
-          });
-          try {
-            const fixedRes = await talkApi.fixTextbookFormat({
-              markdown: chunks[cIdx],
-              precedingContext: prevChunkContext || undefined,
-              model: geminiModelRef.current,
-            });
-            const part = (fixedRes.markdown || chunks[cIdx]).trim();
-            fixedParts.push(part);
-            prevChunkContext = part.slice(-1000);
-          } catch (err) {
-            formatErrorMessage =
-              formatErrorMessage ||
-              (err instanceof Error ? err.message : 'AI formatting could not complete.');
-            fixedParts.push(chunks[cIdx]);
-            prevChunkContext = chunks[cIdx].slice(-1000);
-          }
-        }
-        if (!formatErrorMessage || fixedParts.length > 0) {
-          fixedMarkdown = fixedParts.join('\n\n').trim();
-        }
-      }
-
-      return {
-        fixedBlocks: restoreTextbookPackageFromFormatFix(
-          fixedMarkdown,
-          blocksToFix,
-          figureMap,
-          () => createId('tbb')
-        ),
-        errorMessage: formatErrorMessage,
-      };
-    };
-
     if (insertedDocBlocks.length > 0) {
       let processedDocBlocks: TextbookConvertedBlock[];
       try {
         setAnalyzeProgress({
-          kind: 'images',
-          anchorIndex: insertCursor,
+          kind: 'document',
+          anchorIndex: activeSel.startLineIdx,
           current: 1,
           total: 1,
-          stageLabel: 'fixing the format',
+          stageLabel: 'scanning document',
         });
         const { fixedBlocks, errorMessage } = await runAiTextbookFormatFix(
           insertedDocBlocks,
-          insertCursor,
-          initialBeforeBlocks
+          activeSel.startLineIdx,
+          contextBefore,
+          { singleStep: true, stageLabel: 'scanning document' }
         );
         processedDocBlocks = fixedBlocks;
         if (errorMessage) {
@@ -1830,40 +2011,26 @@ export function TextbookTab({
         }
       }
 
-      const prevContentById = new Map(runningBlocks.map((b) => [b.id, b.content]));
-      if (initialAfterBlocks.length === 0) {
-        runningBlocks = dedupeAdjacentFigureCaptions(
-          normalizeTextbookHeadingHierarchy(
-            normalizeBlocksToParagraphs(
-              mergeContinuousTextbookBlocks([...initialBeforeBlocks, ...processedDocBlocks]),
-              () => createId('tbb'),
-              true
-            )
-          )
-        );
-        initialBeforeBlocks = runningBlocks;
-      } else {
-        initialBeforeBlocks = [...initialBeforeBlocks, ...processedDocBlocks];
-        runningBlocks = dedupeAdjacentFigureCaptions([
-          ...initialBeforeBlocks,
-          ...initialAfterBlocks,
-        ]);
-      }
-      insertCursor = initialBeforeBlocks.length;
+      const normalizedDocBlocks = dedupeAdjacentFigureCaptions(
+        normalizeTextbookHeadingHierarchy(mergeContinuousTextbookBlocks(processedDocBlocks))
+      );
+      const outMeta = { insertedIds: [] as string[] };
+      runningNodes = spliceIncomingBlocksAtSelection(
+        runningNodes,
+        activeSel,
+        normalizedDocBlocks,
+        outMeta
+      );
 
       if (!hasVisualFiles) {
-        const materializedIds = runningBlocks
-          .filter((b) => !prevContentById.has(b.id) || prevContentById.get(b.id) !== b.content)
-          .map((b) => b.id);
-        markBlocksAsMaterializing(materializedIds);
-        const nextSnapshot = {
-          committedBlocks: runningBlocks,
-          tailText: nextTailText,
-          tailBlockId: nextTailBlockId,
+        markNodesAsMaterializing(outMeta.insertedIds);
+        const nextSnapshot: TextbookSnapshot = {
+          docNodes: runningNodes,
           figures: existingFigures,
           sourcePageCount: runningPageCount,
+          selection: null,
         };
-        setCommittedBlocks(runningBlocks);
+        setDocNodes(runningNodes);
         setFigures(existingFigures);
         latestRef.current = nextSnapshot;
         try {
@@ -1874,28 +2041,27 @@ export function TextbookTab({
         if (failedMessages.length > 0) {
           setAnalyzeNotice(failedMessages[0]);
         }
-        suppressTailBlurCommitRef.current = false;
         return;
       }
 
-      setCommittedBlocks(runningBlocks);
-      setFigures(existingFigures);
-      latestRef.current = {
-        committedBlocks: runningBlocks,
-        tailText: nextTailText,
-        tailBlockId: nextTailBlockId,
-        figures: existingFigures,
-        sourcePageCount: runningPageCount,
+      const lastIdx = Math.max(0, runningNodes.length - 1);
+      const lastNode = runningNodes[lastIdx];
+      activeSel = {
+        startLineIdx: lastIdx,
+        startOffset: lastNode?.kind === 'line' ? lastNode.text.length : 0,
+        endLineIdx: lastIdx,
+        endOffset: lastNode?.kind === 'line' ? lastNode.text.length : 0,
       };
+      setDocNodes(runningNodes);
+      setFigures(existingFigures);
     } else if (!hasVisualFiles) {
       if (failedMessages.length > 0) {
         setAnalyzeNotice(failedMessages[0]);
       }
-      suppressTailBlurCommitRef.current = false;
       return;
     }
 
-    // 2) Visual pipeline: treat PDFs page-by-page just like images (render -> batch plan -> scan -> fix format)
+    // 2) PDFs & Images -> Page-by-page scanning pipeline
     const visualFiles = sortImageFilesNaturally([...imageFiles, ...pdfFiles]);
     const rawPackageBlocks: TextbookConvertedBlock[] = [];
     let extractedBlockCount = 0;
@@ -1911,10 +2077,13 @@ export function TextbookTab({
     try {
       setAnalyzeProgress({
         kind: 'images',
-        anchorIndex: insertCursor,
+        anchorIndex: activeSel.startLineIdx,
         current: 1,
         total: visualFiles.length,
-        stageLabel: pdfFiles.length > 0 ? 'preparing PDF pages…' : `scanning 1/${visualFiles.length}`,
+        stageLabel:
+          pdfFiles.length > 0
+            ? 'preparing PDF pages…'
+            : `scanning 1/${visualFiles.length}`,
       });
 
       const preparedItems: PreparedItem[] = [];
@@ -1925,13 +2094,13 @@ export function TextbookTab({
           try {
             const pages = await renderPdfToPageImages(file, {
               maxEdge: 2000,
-              onPageProgress: (cur, total) => {
+              onPageProgress: (curPage, totalPages) => {
                 setAnalyzeProgress({
                   kind: 'images',
-                  anchorIndex: insertCursor,
-                  current: cur,
-                  total,
-                  stageLabel: `rendering PDF ${cur}/${total}`,
+                  anchorIndex: activeSel.startLineIdx,
+                  current: curPage,
+                  total: totalPages,
+                  stageLabel: `rendering PDF ${curPage}/${totalPages}`,
                 });
               },
             });
@@ -1983,9 +2152,7 @@ export function TextbookTab({
       if (preparedItems.length === 0) {
         if (insertedDocBlocks.length > 0) {
           await persistSnapshot({
-            committedBlocks: runningBlocks,
-            tailText: nextTailText,
-            tailBlockId: nextTailBlockId,
+            docNodes: runningNodes,
             figures: existingFigures,
             sourcePageCount: runningPageCount,
           });
@@ -1996,7 +2163,6 @@ export function TextbookTab({
         return;
       }
 
-      // Phase 1: Holistic Batch Planner across all pages/images
       type BatchPlan = Awaited<ReturnType<typeof talkApi.planTextbookBatch>>;
       type PageGuidance = NonNullable<
         Parameters<typeof talkApi.analyzeTextbookPage>[0]['batchGuidance']
@@ -2005,7 +2171,7 @@ export function TextbookTab({
 
       if (preparedItems.length > 1) {
         const PLAN_CHUNK = 8;
-        const initialContext = extractTextbookContextHint(runningBlocks);
+        const initialContext = extractTextbookContextHint(contextBefore);
         for (let start = 0; start < preparedItems.length; start += PLAN_CHUNK) {
           const slice = preparedItems.slice(start, start + PLAN_CHUNK);
           try {
@@ -2029,20 +2195,18 @@ export function TextbookTab({
               });
             });
           } catch {
-            // Non-fatal: per-page extractor still runs with running documentContext
+            // Non-fatal
           }
         }
       }
 
       const totalItems = preparedItems.length;
-
-      // Phase 2: Extract verbatim book-page text 1-by-1 in sequence
       for (let idx = 0; idx < totalItems; idx++) {
         const item = preparedItems[idx];
 
         setAnalyzeProgress({
           kind: 'images',
-          anchorIndex: insertCursor,
+          anchorIndex: activeSel.startLineIdx,
           current: idx + 1,
           total: totalItems,
           stageLabel: `scanning ${idx + 1}/${totalItems}`,
@@ -2051,11 +2215,12 @@ export function TextbookTab({
         const pageBlocks: TextbookConvertedBlock[] = [];
         const nextPageNumber = runningPageCount + 1;
         const documentContext = extractTextbookContextHint([
-          ...initialBeforeBlocks,
+          ...contextBefore,
           ...rawPackageBlocks,
         ]);
         const batchGuidance = guidanceByItemIdx.get(item.itemIndex);
-        let analysis: Awaited<ReturnType<typeof talkApi.analyzeTextbookPage>> | null = null;
+        let analysis: Awaited<ReturnType<typeof talkApi.analyzeTextbookPage>> | null =
+          null;
         let pageErr: unknown = null;
 
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -2083,7 +2248,8 @@ export function TextbookTab({
 
         if (!analysis) {
           failedMessages.push(
-            (pageErr as Error)?.message || `Could not extract text from ${item.name || 'image'}.`
+            (pageErr as Error)?.message ||
+              `Could not extract text from ${item.name || 'image'}.`
           );
         } else {
           const analyzedBlocks = Array.isArray(analysis.blocks) ? analysis.blocks : [];
@@ -2113,16 +2279,14 @@ export function TextbookTab({
               continue;
             }
             if (rawBlock.type === 'text' && rawBlock.content?.trim()) {
-              for (const paragraph of splitMarkdownIntoParagraphs(rawBlock.content)) {
-                pageBlocks.push({
-                  id: createId('tbb'),
-                  type: 'text',
-                  pageNumber: nextPageNumber,
-                  content: paragraph,
-                  ...(mappedBoxId ? { boxId: mappedBoxId } : {}),
-                  ...(rawBlock.boxVariant ? { boxVariant: rawBlock.boxVariant } : {}),
-                });
-              }
+              pageBlocks.push({
+                id: createId('tbb'),
+                type: 'text',
+                pageNumber: nextPageNumber,
+                content: rawBlock.content.trim(),
+                ...(mappedBoxId ? { boxId: mappedBoxId } : {}),
+                ...(rawBlock.boxVariant ? { boxVariant: rawBlock.boxVariant } : {}),
+              });
             }
           }
           if (pageBlocks.length > 0) {
@@ -2133,55 +2297,40 @@ export function TextbookTab({
         }
       }
 
-      // Phase 3 (Final Step): Holistically reprocess the whole uploaded package format
       if (rawPackageBlocks.length > 0) {
         const { fixedBlocks: fixedPackageBlocks } = await runAiTextbookFormatFix(
           rawPackageBlocks,
-          insertCursor,
-          initialBeforeBlocks
+          activeSel.startLineIdx,
+          contextBefore
         );
+        const normalizedPackage = dedupeAdjacentFigureCaptions(
+          normalizeTextbookHeadingHierarchy(
+            mergeContinuousTextbookBlocks(fixedPackageBlocks)
+          )
+        );
+        const outMeta = { insertedIds: [] as string[] };
+        runningNodes = spliceIncomingBlocksAtSelection(
+          runningNodes,
+          activeSel,
+          normalizedPackage,
+          outMeta
+        );
+        markNodesAsMaterializing(outMeta.insertedIds);
 
-        const prevContentById = new Map(runningBlocks.map((b) => [b.id, b.content]));
-        if (initialAfterBlocks.length === 0) {
-          runningBlocks = dedupeAdjacentFigureCaptions(
-            normalizeTextbookHeadingHierarchy(
-              normalizeBlocksToParagraphs(
-                mergeContinuousTextbookBlocks([...initialBeforeBlocks, ...fixedPackageBlocks]),
-                () => createId('tbb'),
-                true
-              )
-            )
-          );
-        } else {
-          runningBlocks = dedupeAdjacentFigureCaptions([
-            ...initialBeforeBlocks,
-            ...fixedPackageBlocks,
-            ...initialAfterBlocks,
-          ]);
-        }
-
-        const materializedIds = runningBlocks
-          .filter((b) => !prevContentById.has(b.id) || prevContentById.get(b.id) !== b.content)
-          .map((b) => b.id);
-        markBlocksAsMaterializing(materializedIds);
-
-        const finalSnapshot = {
-          committedBlocks: runningBlocks,
-          tailText: nextTailText,
-          tailBlockId: nextTailBlockId,
+        const finalSnapshot: TextbookSnapshot = {
+          docNodes: runningNodes,
           figures: existingFigures,
           sourcePageCount: runningPageCount,
+          selection: null,
         };
-        setCommittedBlocks(runningBlocks);
+        setDocNodes(runningNodes);
         setFigures(existingFigures);
         setSourcePageCount(runningPageCount);
         latestRef.current = finalSnapshot;
         await persistSnapshot(finalSnapshot);
       } else if (insertedDocBlocks.length > 0) {
         await persistSnapshot({
-          committedBlocks: runningBlocks,
-          tailText: nextTailText,
-          tailBlockId: nextTailBlockId,
+          docNodes: runningNodes,
           figures: existingFigures,
           sourcePageCount: runningPageCount,
         });
@@ -2195,30 +2344,230 @@ export function TextbookTab({
     } catch (err) {
       setAnalyzeNotice((err as Error).message || 'Failed to extract text from file.');
     } finally {
-      suppressTailBlurCommitRef.current = false;
       setAnalyzeProgress(null);
     }
   };
 
-  const handlePaste = (e: ClipboardEvent<HTMLElement>) => {
+  // ============================================================================
+  // Unified Always-Editable Canvas Event Handlers
+  // ============================================================================
+
+  const handleCanvasInput = (_e: FormEvent<HTMLDivElement>) => {
+    if (isComposingRef.current || analyzeProgress) return;
+    const canvasEl = flowRootRef.current;
+    if (!canvasEl) return;
+
+    const cur = latestRef.current;
+    const prevNodes = cur.docNodes;
+    const domSel = readDomSelectionFromCanvas(canvasEl, prevNodes, lineRefs.current);
+
+    let changed = false;
+    let delta = 0;
+    const nextNodes = prevNodes.map((node) => {
+      if (node.kind !== 'line') return node;
+      const el = lineRefs.current[node.id];
+      if (!el || !canvasEl.contains(el)) return node;
+      const domText = readSpanPlainText(el);
+      const domBold = readSpanBoldRanges(el);
+      if (
+        domText !== node.text ||
+        !areBoldRangesEqual(domBold, normalizeBoldRanges(node.boldRanges, node.text.length))
+      ) {
+        changed = true;
+        delta += domText.length - node.text.length;
+        return {
+          ...node,
+          text: domText,
+          ...(domBold ? { boldRanges: domBold } : { boldRanges: undefined }),
+        };
+      }
+      return node;
+    });
+
+    if (!changed) return;
+
+    const isBulk = Math.abs(delta) > 1;
+    commitDocUpdate(nextNodes, domSel, {
+      undoMode: isBulk ? 'immediate' : 'typing',
+      typingKind: delta < 0 ? 'delete' : 'insert',
+      immediateSave: false,
+    });
+  };
+
+  const handleCanvasKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
-    ) {
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'BUTTON')) {
       return;
     }
+    if (analyzeProgress) {
+      e.preventDefault();
+      return;
+    }
+
+    if (e.nativeEvent.isComposing || isComposingRef.current) return;
+
+    const canvasEl = flowRootRef.current;
+    if (!canvasEl) return;
+
+    // Ctrl+A / Cmd+A selects ENTIRE textbook text cleanly across every title/list/paragraph
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      const bounds = getAllLineBounds(latestRef.current.docNodes);
+      if (bounds) {
+        restoreDomSelectionInCanvas(canvasEl, latestRef.current.docNodes, lineRefs.current, {
+          startLineIdx: bounds.firstIdx,
+          startOffset: 0,
+          endLineIdx: bounds.lastIdx,
+          endOffset: bounds.lastLen,
+        });
+      }
+      return;
+    }
+
+    const curNodes = latestRef.current.docNodes;
+    const sel = readDomSelectionFromCanvas(canvasEl, curNodes, lineRefs.current);
+    if (!sel) return;
+
+    // Tab / Shift+Tab indentation
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const res = applyDocTab(curNodes, sel, e.shiftKey);
+      commitDocUpdate(res.nodes, res.selection, { undoMode: 'immediate' });
+      return;
+    }
+
+    // Enter
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const res = applyDocEnter(curNodes, sel, () => createId('tbb'), e.shiftKey);
+      commitDocUpdate(res.nodes, res.selection, { undoMode: 'immediate' });
+      return;
+    }
+
+    // Backspace across lines or at offset 0 (unformat / merge with previous line)
+    if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const res = applyDocBackspace(curNodes, sel, () => createId('tbb'));
+      if (res) {
+        e.preventDefault();
+        commitDocUpdate(res.nodes, res.selection, { undoMode: 'immediate' });
+      }
+      return;
+    }
+
+    // Delete across lines or at end of line
+    if (e.key === 'Delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const res = applyDocForwardDelete(curNodes, sel, () => createId('tbb'));
+      if (res) {
+        e.preventDefault();
+        commitDocUpdate(res.nodes, res.selection, { undoMode: 'immediate' });
+      }
+      return;
+    }
+
+    // Printable key typed while a multi-line selection (including Ctrl+A) is active
+    if (
+      sel.startLineIdx !== sel.endLineIdx &&
+      e.key.length === 1 &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      e.preventDefault();
+      const cleared = deleteDocSelection(curNodes, sel, () => createId('tbb'));
+      const inserted = insertPastedTextIntoDoc(
+        cleared.nodes,
+        cleared.selection,
+        e.key,
+        () => createId('tbb')
+      );
+      commitDocUpdate(inserted.nodes, inserted.selection, { undoMode: 'immediate' });
+    }
+  };
+
+  const handleCanvasCopy = (e: ClipboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      return;
+    }
+    const sel = readDomSelectionFromCanvas(
+      flowRootRef.current,
+      latestRef.current.docNodes,
+      lineRefs.current
+    );
+    if (!sel) return;
+    if (sel.startLineIdx === sel.endLineIdx && sel.startOffset === sel.endOffset) {
+      return;
+    }
+    e.preventDefault();
+    const text = serializeDocRangeToPlainText(latestRef.current.docNodes, sel);
+    e.clipboardData.setData('text/plain', text);
+  };
+
+  const handleCanvasCut = (e: ClipboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      return;
+    }
+    const sel = readDomSelectionFromCanvas(
+      flowRootRef.current,
+      latestRef.current.docNodes,
+      lineRefs.current
+    );
+    if (!sel) return;
+    if (sel.startLineIdx === sel.endLineIdx && sel.startOffset === sel.endOffset) {
+      return;
+    }
+    e.preventDefault();
+    const text = serializeDocRangeToPlainText(latestRef.current.docNodes, sel);
+    e.clipboardData.setData('text/plain', text);
+    const res = deleteDocSelection(latestRef.current.docNodes, sel, () => createId('tbb'));
+    commitDocUpdate(res.nodes, res.selection, {
+      undoMode: 'immediate',
+      immediateSave: true,
+    });
+  };
+
+  const handleCanvasPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      return;
+    }
+    if (analyzeProgress) {
+      e.preventDefault();
+      return;
+    }
+
+    const sel = getCurrentOrEndSelection();
     const pastedFiles = clipboardPayloadToFiles(e.clipboardData);
     if (pastedFiles.length > 0) {
       e.preventDefault();
-      void processDroppedFiles(pastedFiles);
+      e.stopPropagation();
+      void processDroppedFiles(pastedFiles, sel);
       return;
     }
+
     const plain = e.clipboardData?.getData('text/plain');
-    const pastedUrls = plain ? extractStandaloneUrlsFromPaste(plain) : null;
-    if (pastedUrls && pastedUrls.length > 0) {
+    if (plain && plain.length > 0) {
+      const pastedUrls = extractStandaloneUrlsFromPaste(plain);
+      if (pastedUrls && pastedUrls.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        void processWebsiteUrls(pastedUrls, sel);
+        return;
+      }
+
       e.preventDefault();
-      void processWebsiteUrls(pastedUrls);
+      e.stopPropagation();
+      const res = insertPastedTextIntoDoc(
+        latestRef.current.docNodes,
+        sel,
+        plain,
+        () => createId('tbb')
+      );
+      commitDocUpdate(res.nodes, res.selection, {
+        undoMode: 'immediate',
+        immediateSave: true,
+      });
     }
   };
 
@@ -2232,9 +2581,7 @@ export function TextbookTab({
       if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       if (target) {
-        if (sectionRef.current?.contains(target)) {
-          return;
-        }
+        if (sectionRef.current?.contains(target)) return;
         if (
           target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
@@ -2261,390 +2608,196 @@ export function TextbookTab({
     return () => window.removeEventListener('paste', onWindowPaste);
   }, []);
 
-  const finishEditingRef = useRef<(blockId: string, overrideText?: string) => void>(() => {});
-  const commitTailRef = useRef<() => void>(() => {});
+  // ============================================================================
+  // Right-Click Context Menu
+  // ============================================================================
 
-  useEffect(() => {
-    const onGlobalPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (editingTextBlockId) {
-        const blockContainer = blockRefs.current[editingTextBlockId];
-        if (!blockContainer || !target || !blockContainer.contains(target)) {
-          finishEditingRef.current(editingTextBlockId);
+  const handleCanvasContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('figure')) return;
+    if (analyzeProgress) return;
+
+    const nodes = latestRef.current.docNodes;
+    let sel = readDomSelectionFromCanvas(flowRootRef.current, nodes, lineRefs.current);
+
+    if (!sel) {
+      const clickedLineEl = target?.closest('[data-line-id]') as HTMLElement | null;
+      const clickedId = clickedLineEl?.dataset.lineId;
+      const clickedIdx = clickedId ? nodes.findIndex((n) => n.id === clickedId) : -1;
+      const fallbackIdx =
+        clickedIdx !== -1
+          ? clickedIdx
+          : nodes.findIndex((n) => n.kind === 'line');
+      if (fallbackIdx === -1) return;
+      sel = {
+        startLineIdx: fallbackIdx,
+        startOffset: 0,
+        endLineIdx: fallbackIdx,
+        endOffset: 0,
+      };
+    } else {
+      // Check if cursor right-clicked on a DIFFERENT line when selection is collapsed
+      const isCollapsed =
+        sel.startLineIdx === sel.endLineIdx && sel.startOffset === sel.endOffset;
+      if (isCollapsed) {
+        const clickedLineEl = target?.closest('[data-line-id]') as HTMLElement | null;
+        const clickedId = clickedLineEl?.dataset.lineId;
+        const clickedIdx = clickedId ? nodes.findIndex((n) => n.id === clickedId) : -1;
+        if (clickedIdx !== -1 && clickedIdx !== sel.startLineIdx) {
+          sel = {
+            startLineIdx: clickedIdx,
+            startOffset: 0,
+            endLineIdx: clickedIdx,
+            endOffset: 0,
+          };
         }
       }
-      if (
-        tailEditableRef.current &&
-        document.activeElement === tailEditableRef.current &&
-        (!tailDropZoneRef.current || !target || !tailDropZoneRef.current.contains(target))
-      ) {
-        commitTailRef.current();
-        tailEditableRef.current.blur();
-      }
-    };
-    window.addEventListener('pointerdown', onGlobalPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onGlobalPointerDown, true);
-  }, [editingTextBlockId]);
-
-  const handleTailTextChange = (nextVal: string, meta?: { isNativeHistory?: boolean }) => {
-    const cur = latestRef.current;
-    if (!meta?.isNativeHistory) {
-      const delta = nextVal.length - cur.tailText.length;
-      const isBulk = Math.abs(delta) > 1 || (cur.tailText.length > 0 && nextVal.length === 0);
-      recordUndoCheckpoint(
-        cur,
-        isBulk ? 'immediate' : 'typing',
-        `tail:${cur.tailBlockId}`,
-        delta < 0 ? 'delete' : 'insert'
-      );
     }
-    setTailText(nextVal);
-    scheduleSave({
-      ...cur,
-      tailText: nextVal,
+
+    e.preventDefault();
+    const startNode = nodes[sel.startLineIdx];
+    const activeStyle: TextbookDocLineStyle =
+      startNode && startNode.kind === 'line' ? startNode.style : 'normal';
+    const activeIndent =
+      startNode && startNode.kind === 'line' ? startNode.indent : 0;
+    const hasTextSelection =
+      sel.startLineIdx !== sel.endLineIdx || sel.startOffset !== sel.endOffset;
+
+    const pos = clampContextMenuPosition(
+      e.clientX,
+      e.clientY,
+      236,
+      460,
+      window.innerWidth,
+      window.innerHeight
+    );
+
+    setContextMenu({
+      x: pos.left,
+      y: pos.top,
+      selection: sel,
+      activeStyle,
+      activeIndent,
+      hasTextSelection,
     });
   };
 
-  const handleUpdateCommittedText = (
-    blockId: string,
-    nextContent: string,
-    meta?: { isNativeHistory?: boolean }
+  const handleRunContextFormat = (command: TextbookDocFormatCommand) => {
+    if (!contextMenu) return;
+    const sel = contextMenu.selection;
+    setContextMenu(null);
+    const res = applyDocFormatCommand(
+      latestRef.current.docNodes,
+      sel,
+      command,
+      () => createId('tbb')
+    );
+    commitDocUpdate(res.nodes, res.selection, {
+      undoMode: 'immediate',
+      immediateSave: true,
+    });
+  };
+
+  const handleCopyFromContextMenu = async () => {
+    if (!contextMenu) return;
+    const sel = contextMenu.selection;
+    setContextMenu(null);
+    const text = serializeDocRangeToPlainText(latestRef.current.docNodes, sel);
+    if (text && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // Ignore clipboard fallback
+      }
+    }
+    restoreDomSelectionInCanvas(
+      flowRootRef.current,
+      latestRef.current.docNodes,
+      lineRefs.current,
+      sel
+    );
+  };
+
+  // ============================================================================
+  // Figure Handlers & Drag Reordering
+  // ============================================================================
+
+  const openFilePickerForSlot = (nodeId: string) => {
+    pendingPickerSlotIdRef.current = nodeId;
+    if (slotFileInputRef.current) {
+      slotFileInputRef.current.value = '';
+      slotFileInputRef.current.click();
+    }
+  };
+
+  const handleUpdateTableCell = (
+    rowNodeId: string,
+    existingCells: DocTableCell[],
+    colIdx: number,
+    colCount: number,
+    nextText: string
   ) => {
     const cur = latestRef.current;
-    if (!meta?.isNativeHistory) {
-      const prevContent = cur.committedBlocks.find((b) => b.id === blockId)?.content ?? '';
-      const delta = nextContent.length - prevContent.length;
-      const isBulk = Math.abs(delta) > 1 || (prevContent.length > 0 && nextContent.length === 0);
-      recordUndoCheckpoint(
-        cur,
-        isBulk ? 'immediate' : 'typing',
-        `block:${blockId}`,
-        delta < 0 ? 'delete' : 'insert'
-      );
-    }
-    const nextBlocks = cur.committedBlocks.map((b) =>
-      b.id === blockId ? { ...b, content: nextContent } : b
+    const padded = Array.from({ length: colCount }, (_, idx) =>
+      existingCells[idx] ? { ...existingCells[idx] } : { text: '' }
     );
-    setCommittedBlocks(nextBlocks);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks });
-  };
+    const cleaned = nextText.replace(/\r?\n/g, ' ').trim();
+    padded[colIdx] = { text: cleaned };
 
-  const handleRemoveCommittedTextBlock = (blockId: string) => {
-    const cur = latestRef.current;
-    recordUndoCheckpoint(cur, 'immediate');
-    const nextBlocks = cur.committedBlocks.filter((b) => b.id !== blockId);
-    setEditingTextBlockId((prev) => (prev === blockId ? null : prev));
-    setCommittedBlocks(nextBlocks);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-  };
-
-  finishEditingRef.current = finishEditingTextBlock;
-  commitTailRef.current = commitTailTextToBlocks;
-
-  const handleMoveBlock = (blockId: string, direction: 'up' | 'down') => {
-    const cur = latestRef.current;
-    const nextBlocks = moveTextbookBlock(cur.committedBlocks, blockId, direction);
-    if (nextBlocks === cur.committedBlocks) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    setCommittedBlocks(nextBlocks);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-  };
-
-  const handleReorderBlocks = (sourceId: string, targetId: string) => {
-    const cur = latestRef.current;
-    const nextBlocks = reorderTextbookBlock(cur.committedBlocks, sourceId, targetId);
-    if (nextBlocks === cur.committedBlocks) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    setCommittedBlocks(nextBlocks);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-  };
-
-  const handleMoveBlockToTail = (sourceId: string) => {
-    const cur = latestRef.current;
-    const moved = moveTextbookBlockToTail(
-      cur.committedBlocks,
-      cur.tailText,
-      cur.tailBlockId,
-      sourceId
+    const updatedFields = serializeTableRowCellsToLineFields(padded);
+    const nextNodes = cur.docNodes.map((n) =>
+      n.id === rowNodeId && n.kind === 'line'
+        ? {
+            ...n,
+            text: updatedFields.text,
+            ...(updatedFields.boldRanges
+              ? { boldRanges: updatedFields.boldRanges }
+              : { boldRanges: undefined }),
+          }
+        : n
     );
-    if (moved.committedBlocks === cur.committedBlocks && moved.tailText === cur.tailText) {
-      return;
-    }
-    recordUndoCheckpoint(cur, 'immediate');
-    const nextTailId = moved.committedTail ? createId('tbb') : cur.tailBlockId;
-    const nextSnapshot = {
-      ...cur,
-      committedBlocks: moved.committedBlocks,
-      tailText: moved.tailText,
-      tailBlockId: nextTailId,
-    };
-    setCommittedBlocks(moved.committedBlocks);
-    setTailText(moved.tailText);
-    setTailBlockId(nextTailId);
-    scheduleSave(nextSnapshot, true);
+
+    commitDocUpdate(nextNodes, null, {
+      undoMode: 'immediate',
+      immediateSave: true,
+    });
   };
 
-  const startInternalBlockDrag = (e: DragEvent<HTMLElement>, blockId: string) => {
-    internalDragRef.current = true;
-    e.stopPropagation();
-    e.dataTransfer.setData(BLOCK_DRAG_MIME, blockId);
-    e.dataTransfer.effectAllowed = 'move';
-    setIsDraggingFiles(false);
-    setDraggingBlockId(blockId);
-  };
-
-  const endInternalBlockDrag = () => {
-    internalDragRef.current = false;
-    setDraggingBlockId(null);
-    setDragOverBlockId(null);
-  };
-
-  /**
-   * Line-based ghost-free vertical pointer drag for full-width figure cards:
-   * - Lifts a solid opaque copy of the card smoothly under the pointer
-   * - Measures visual prose lines once on drag start so the figure can land cleanly above or below any line/paragraph
-   * - Shows a full-width landing slot in the flow
-   */
-  const startFigurePointerDrag = (
-    e: ReactPointerEvent<HTMLElement>,
-    blockId: string,
-    immediateThreshold = false
-  ) => {
-    if (e.button !== 0) return;
-
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const threshold = immediateThreshold ? 3 : 6;
-    let dragActive = false;
-    let prevPointerY = startY;
-    let lastSwapPointerY = startY;
-    let lastSwapDir: 'up' | 'down' | null = null;
-
-    const onMove = (moveEvent: PointerEvent) => {
-      if (!dragActive) {
-        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < threshold) {
-          return;
-        }
-        const curSnap = latestRef.current;
-        const startIdx = curSnap.committedBlocks.findIndex(
-          (b) => b.id === blockId && b.type === 'figure'
-        );
-        if (startIdx === -1) return;
-        const dragBlock = curSnap.committedBlocks[startIdx];
-        const fig = curSnap.figures.find((f) => f.id === dragBlock.figureId);
-        const figEl = blockRefs.current[blockId];
-        if (!fig?.image.dataUrl || !figEl) return;
-
-        const rect = figEl.getBoundingClientRect();
-        const startFlowTop = flowRootRef.current?.getBoundingClientRect().top ?? 0;
-        const startScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
-        const curFiguresBefore = curSnap.committedBlocks
-          .slice(0, startIdx + 1)
-          .filter((b) => b.type === 'figure').length;
-        const figCode = fig.code || dragBlock.figureCode;
-        const imageLabel = formatTextbookImageLabel(figCode, Math.max(1, curFiguresBefore));
-
-        const { baseBlocks, hadTailText } = buildDragBaseFlow(
-          curSnap.committedBlocks,
-          curSnap.tailText,
-          curSnap.tailBlockId,
-          blockId
-        );
-        lineTargetsRef.current = null;
-
-        const initialDrag: ActiveFigureDragState = {
-          blockId,
-          figureId: fig.id,
-          src: fig.image.dataUrl,
-          caption: dragBlock.caption ?? fig.caption ?? '',
-          imageLabel,
-          pageNumber: fig.pageNumber,
-          figCode,
-          startRect: {
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            height: rect.height,
-          },
-          startFlowTop,
-          startCardTopInFlow: rect.top - startFlowTop,
-          startScrollTop,
-          baseWidthPct: 100,
-          baseHeightPx: Math.max(88, Math.round(rect.height)),
-          baseBlocks,
-          hadTailText,
-          lineTargets: null,
-          targetIdx: 0,
-          targetAlign: 'center',
-        };
-
-        dragActive = true;
-        suppressFigureClickRef.current = true;
-        setEditingTextBlockId(null);
-        window.getSelection()?.removeAllRanges();
-        activeFigureDragRef.current = initialDrag;
-        setActiveFigureDrag(initialDrag);
-        setSelectedFigureBlockId(blockId);
-      }
-
-      const curDrag = activeFigureDragRef.current;
-      if (!curDrag) return;
-
-      const dx = moveEvent.clientX - startX;
-      const dy = moveEvent.clientY - startY;
-      if (dragFloatingCardRef.current) {
-        dragFloatingCardRef.current.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.01)`;
-      }
-
-      const curFlowTop = flowRootRef.current?.getBoundingClientRect().top ?? curDrag.startFlowTop;
-      const cardTop = curDrag.startRect.top + dy - curFlowTop;
-      const cardHeight = curDrag.startRect.height;
-
-      const pointerDeltaY = moveEvent.clientY - prevPointerY;
-      const movingUp =
-        pointerDeltaY < 0 &&
-        (lastSwapDir !== 'down' || lastSwapPointerY - moveEvent.clientY >= 12);
-      const movingDown =
-        pointerDeltaY > 0 &&
-        (lastSwapDir !== 'up' || moveEvent.clientY - lastSwapPointerY >= 12);
-      prevPointerY = moveEvent.clientY;
-
-      const targets = lineTargetsRef.current;
-      const nextTargetIdx = targets
-        ? resolveLineDragTarget({
-            targets,
-            currentTargetIdx: curDrag.targetIdx,
-            targetAlign: 'center',
-            cardTop,
-            cardHeight,
-            placeholderHeight: curDrag.baseHeightPx,
-            movingUp,
-            movingDown,
-          })
-        : curDrag.targetIdx;
-
-      if (nextTargetIdx !== curDrag.targetIdx) {
-        lastSwapPointerY = moveEvent.clientY;
-        lastSwapDir = movingUp ? 'up' : movingDown ? 'down' : lastSwapDir;
-        const updatedDrag: ActiveFigureDragState = {
-          ...curDrag,
-          targetIdx: nextTargetIdx,
-        };
-        activeFigureDragRef.current = updatedDrag;
-        setActiveFigureDrag(updatedDrag);
-      }
-    };
-
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      if (dragActive) {
-        const dragState = activeFigureDragRef.current;
-        const finalTargets = lineTargetsRef.current;
-        activeFigureDragRef.current = null;
-        lineTargetsRef.current = null;
-        setActiveFigureDrag(null);
-        if (dragState) {
-          const cur = latestRef.current;
-          const chosenTarget = finalTargets?.[dragState.targetIdx];
-          const placed = applyLineDraggedFigurePlacement({
-            committedBlocks: cur.committedBlocks,
-            tailText: cur.tailText,
-            tailBlockId: cur.tailBlockId,
-            dragBlockId: dragState.blockId,
-            targetBlockIndex: chosenTarget?.blockIndex ?? dragState.baseBlocks.length,
-            targetSplitOffset: chosenTarget?.splitOffset ?? 0,
-            targetAlign: 'center',
-            createNewBlockId: () => createId('tbb'),
-          });
-          const normalizedPlaced = normalizeBlocksToParagraphs(
-            placed.committedBlocks,
-            () => createId('tbb'),
-            true
-          );
-          const nextTailId = placed.committedTail ? createId('tbb') : cur.tailBlockId;
-          const nextSnapshot = {
-            ...cur,
-            committedBlocks: normalizedPlaced,
-            tailText: placed.tailText,
-            tailBlockId: nextTailId,
-          };
-          recordUndoCheckpoint(cur, 'immediate');
-          setCommittedBlocks(normalizedPlaced);
-          setTailText(placed.tailText);
-          setTailBlockId(nextTailId);
-          scheduleSave(nextSnapshot, true);
-        }
-        requestAnimationFrame(() => {
-          suppressFigureClickRef.current = false;
-        });
-      }
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-
-  const handleSplitTextBlock = (blockId: string) => {
+  const handleUpdateFigureCaption = (nodeId: string, nextCaption: string) => {
     const cur = latestRef.current;
-    const editableEl = editableTextRefs.current[blockId];
-    const cursorOffset = editableEl ? getEditableCaretOffset(editableEl) : undefined;
-    const newId = createId('tbb');
-    const nextBlocks = splitTextBlockAtOffset(cur.committedBlocks, blockId, cursorOffset, newId);
-    if (nextBlocks === cur.committedBlocks) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    setCommittedBlocks(nextBlocks);
-    setFocusBlockId(newId);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-  };
-
-  const handleMergeWithNext = (blockId: string) => {
-    const cur = latestRef.current;
-    const nextBlocks = mergeTextBlockWithNext(cur.committedBlocks, blockId);
-    if (nextBlocks === cur.committedBlocks) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    setCommittedBlocks(nextBlocks);
-    scheduleSave({ ...cur, committedBlocks: nextBlocks }, true);
-  };
-
-  const handleUpdateFigureCaption = (blockId: string, nextCaption: string) => {
-    const cur = latestRef.current;
-    const targetBlock = cur.committedBlocks.find(
-      (b) => b.id === blockId && b.type === 'figure'
+    const targetNode = cur.docNodes.find(
+      (n): n is TextbookDocFigureNode => n.id === nodeId && n.kind === 'figure'
     );
-    if (!targetBlock) return;
-    const prevCaption = targetBlock.caption ?? '';
+    if (!targetNode) return;
+    const prevCaption = targetNode.caption ?? '';
     const delta = nextCaption.length - prevCaption.length;
-    const isBulk = Math.abs(delta) > 1 || (prevCaption.length > 0 && nextCaption.length === 0);
-    recordUndoCheckpoint(
-      cur,
-      isBulk ? 'immediate' : 'typing',
-      `caption:${blockId}`,
-      delta < 0 ? 'delete' : 'insert'
+    const isBulk =
+      Math.abs(delta) > 1 || (prevCaption.length > 0 && nextCaption.length === 0);
+
+    const nextNodes = cur.docNodes.map((n) =>
+      n.id === nodeId && n.kind === 'figure' ? { ...n, caption: nextCaption } : n
     );
-    const figId = targetBlock.figureId;
-    const nextBlocks = cur.committedBlocks.map((b) =>
-      b.id === blockId ? { ...b, caption: nextCaption } : b
-    );
-    const nextFigures = figId
+    const nextFigures = targetNode.figureId
       ? cur.figures.map((f) =>
-          f.id === figId
-            ? { ...f, caption: nextCaption, image: { ...f.image, caption: nextCaption } }
+          f.id === targetNode.figureId
+            ? {
+                ...f,
+                caption: nextCaption,
+                image: { ...f.image, caption: nextCaption },
+              }
             : f
         )
       : cur.figures;
-    setCommittedBlocks(nextBlocks);
-    setFigures(nextFigures);
-    scheduleSave({
-      ...cur,
-      committedBlocks: nextBlocks,
-      figures: nextFigures,
+
+    commitDocUpdate(nextNodes, null, {
+      undoMode: isBulk ? 'immediate' : 'typing',
+      typingKind: delta < 0 ? 'delete' : 'insert',
+      immediateSave: false,
+      nextFigures,
     });
   };
 
-  const handleFillFigureSlot = async (blockId: string, file: File) => {
+  const handleFillFigureSlot = async (nodeId: string, file: File) => {
     if (!isImageFile(file)) {
       setAnalyzeNotice('Please drop or choose an image file for that image box.');
       return;
@@ -2656,17 +2809,16 @@ export function TextbookTab({
       const prepared = await preparePageImageDataUrl(rawDataUrl, normalizedMime, 1600);
 
       const cur = latestRef.current;
-      const targetBlock = cur.committedBlocks.find(
-        (b) => b.id === blockId && b.type === 'figure'
+      const targetNode = cur.docNodes.find(
+        (n): n is TextbookDocFigureNode => n.id === nodeId && n.kind === 'figure'
       );
-      if (!targetBlock) return;
-      recordUndoCheckpoint(cur, 'immediate');
+      if (!targetNode) return;
 
-      const existingFig = targetBlock.figureId
-        ? cur.figures.find((f) => f.id === targetBlock.figureId)
+      const existingFig = targetNode.figureId
+        ? cur.figures.find((f) => f.id === targetNode.figureId)
         : undefined;
       const resolvedCaption = (
-        targetBlock.caption ??
+        targetNode.caption ??
         existingFig?.caption ??
         cleanImageLabel(file.name) ??
         ''
@@ -2678,7 +2830,10 @@ export function TextbookTab({
 
       if (existingFig) {
         figId = existingFig.id;
-        code = existingFig.code || targetBlock.figureCode || getNextTextbookImageCode(cur.figures);
+        code =
+          existingFig.code ||
+          targetNode.figureCode ||
+          getNextTextbookImageCode(cur.figures);
         nextFigures = cur.figures.map((f) =>
           f.id === existingFig.id
             ? {
@@ -2694,7 +2849,7 @@ export function TextbookTab({
                   dataUrl: prepared.dataUrl,
                   textbookCode: code,
                   caption: resolvedCaption,
-                  pageNumber: targetBlock.pageNumber,
+                  pageNumber: targetNode.pageNumber,
                 },
               }
             : f
@@ -2705,7 +2860,7 @@ export function TextbookTab({
         const newFig: TextbookFigure = {
           id: figId,
           code,
-          pageNumber: targetBlock.pageNumber,
+          pageNumber: targetNode.pageNumber,
           caption: resolvedCaption,
           image: {
             id: figId,
@@ -2715,7 +2870,7 @@ export function TextbookTab({
             dataUrl: prepared.dataUrl,
             textbookCode: code,
             caption: resolvedCaption,
-            pageNumber: targetBlock.pageNumber,
+            pageNumber: targetNode.pageNumber,
           },
         };
         nextFigures = normalizeTextbookFigureCodes([...cur.figures, newFig]);
@@ -2723,322 +2878,258 @@ export function TextbookTab({
 
       const assignedCode =
         nextFigures.find((f) => f.id === figId)?.code || code;
-      const nextBlocks = cur.committedBlocks.map((b) =>
-        b.id === blockId
+      const nextNodes = cur.docNodes.map((n) =>
+        n.id === nodeId && n.kind === 'figure'
           ? {
-              ...b,
+              ...n,
               figureId: figId,
               figureCode: assignedCode,
               caption: resolvedCaption,
             }
-          : b
+          : n
       );
 
-      const nextSnapshot = {
-        ...cur,
-        committedBlocks: nextBlocks,
-        figures: nextFigures,
-      };
       setAnalyzeNotice(null);
-      setCommittedBlocks(nextBlocks);
-      setFigures(nextFigures);
-      setSelectedFigureBlockId(blockId);
-      scheduleSave(nextSnapshot, true);
+      setSelectedFigureId(nodeId);
+      commitDocUpdate(nextNodes, null, {
+        undoMode: 'immediate',
+        immediateSave: true,
+        nextFigures,
+      });
     } catch (err) {
-      setAnalyzeNotice((err as Error).message || 'Could not load that image into the box.');
+      setAnalyzeNotice(
+        (err as Error).message || 'Could not load that image into the box.'
+      );
     }
   };
 
-  const handleClearFigureImage = (blockId: string) => {
+  const handleClearFigureImage = (nodeId: string) => {
     const cur = latestRef.current;
-    const targetBlock = cur.committedBlocks.find(
-      (b) => b.id === blockId && b.type === 'figure'
+    const targetNode = cur.docNodes.find(
+      (n): n is TextbookDocFigureNode => n.id === nodeId && n.kind === 'figure'
     );
-    if (!targetBlock) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    const removedFigId = targetBlock.figureId;
-    const nextBlocks: TextbookConvertedBlock[] = cur.committedBlocks.map((b): TextbookConvertedBlock => {
-      if (b.id !== blockId) return b;
-      const { figureId: _fId, figureCode: _fCode, ...rest } = b;
+    if (!targetNode) return;
+    const removedFigId = targetNode.figureId;
+    const nextNodes: TextbookDocNode[] = cur.docNodes.map((n) => {
+      if (n.id !== nodeId || n.kind !== 'figure') return n;
+      const { figureId: _fId, figureCode: _fCode, ...rest } = n;
       return rest;
     });
-    const stillUsedElsewhere = removedFigId
-      ? nextBlocks.some((b) => b.type === 'figure' && b.figureId === removedFigId)
+    const stillUsed = removedFigId
+      ? nextNodes.some((n) => n.kind === 'figure' && n.figureId === removedFigId)
       : false;
     const nextFigures =
-      removedFigId && !stillUsedElsewhere
+      removedFigId && !stillUsed
         ? cur.figures.filter((f) => f.id !== removedFigId)
         : cur.figures;
 
-    setCommittedBlocks(nextBlocks);
-    setFigures(nextFigures);
-    scheduleSave(
-      {
-        ...cur,
-        committedBlocks: nextBlocks,
-        figures: nextFigures,
-      },
-      true
-    );
+    commitDocUpdate(nextNodes, null, {
+      undoMode: 'immediate',
+      immediateSave: true,
+      nextFigures,
+    });
   };
 
-  const handleRemoveFigure = (blockId: string) => {
+  const handleRemoveFigure = (nodeId: string) => {
     const cur = latestRef.current;
-    const targetBlock = cur.committedBlocks.find(
-      (b) => b.id === blockId && b.type === 'figure'
+    const targetNode = cur.docNodes.find(
+      (n): n is TextbookDocFigureNode => n.id === nodeId && n.kind === 'figure'
     );
-    if (!targetBlock) return;
-    recordUndoCheckpoint(cur, 'immediate');
-    const removedFigId = targetBlock.figureId;
-    const nextBlocks = coalesceAdjacentTextBlocks(
-      cur.committedBlocks.filter((b) => b.id !== blockId)
-    );
-    const stillUsedElsewhere = removedFigId
-      ? nextBlocks.some((b) => b.type === 'figure' && b.figureId === removedFigId)
+    if (!targetNode) return;
+    const removedFigId = targetNode.figureId;
+    const nextNodes = cur.docNodes.filter((n) => n.id !== nodeId);
+    const stillUsed = removedFigId
+      ? nextNodes.some((n) => n.kind === 'figure' && n.figureId === removedFigId)
       : false;
     const nextFigures =
-      removedFigId && !stillUsedElsewhere
+      removedFigId && !stillUsed
         ? cur.figures.filter((f) => f.id !== removedFigId)
         : cur.figures;
-    setSelectedFigureBlockId(null);
-    setCommittedBlocks(nextBlocks);
-    setFigures(nextFigures);
-    scheduleSave(
-      {
-        ...cur,
-        committedBlocks: nextBlocks,
-        figures: nextFigures,
-      },
-      true
-    );
-  };
-
-  const applyHistorySnapshot = (target: TextbookSnapshot) => {
-    const cloned = cloneTextbookSnapshot(target);
-    lastTypingBurstRef.current = null;
-    setEditingTextBlockId(null);
-    setSelectedFigureBlockId(null);
-    setCommittedBlocks(cloned.committedBlocks);
-    setTailText(cloned.tailText);
-    setTailBlockId(cloned.tailBlockId);
-    setFigures(cloned.figures);
-    setSourcePageCount(cloned.sourcePageCount);
-    latestRef.current = cloned;
-    scheduleSave(cloned, true);
-  };
-
-  const handleUndo = () => {
-    if (analyzeProgress !== null) return;
-    let res = stepUndo(historyRef.current, cloneTextbookSnapshot(latestRef.current));
-    while (res && areTextbookSnapshotsEqual(res.nextState, latestRef.current)) {
-      res = stepUndo(res.history, cloneTextbookSnapshot(latestRef.current));
-    }
-    if (!res) return;
-    historyRef.current = res.history;
-    applyHistorySnapshot(res.nextState);
-  };
-
-  const handleRedo = () => {
-    if (analyzeProgress !== null) return;
-    let res = stepRedo(historyRef.current, cloneTextbookSnapshot(latestRef.current));
-    while (res && areTextbookSnapshotsEqual(res.nextState, latestRef.current)) {
-      res = stepRedo(res.history, cloneTextbookSnapshot(latestRef.current));
-    }
-    if (!res) return;
-    historyRef.current = res.history;
-    applyHistorySnapshot(res.nextState);
-  };
-
-  const undoRef = useRef(handleUndo);
-  undoRef.current = handleUndo;
-  const redoRef = useRef(handleRedo);
-  redoRef.current = handleRedo;
-
-  useEffect(() => {
-    const onUndoRedoKeyDown = (e: KeyboardEvent) => {
-      if (lightboxFigure) return;
-      const undoPressed = isUndoShortcut(e);
-      const redoPressed = !undoPressed && isRedoShortcut(e);
-      if (!undoPressed && !redoPressed) return;
-
-      const active = document.activeElement as HTMLElement | null;
-      const isEditable = Boolean(
-        active &&
-          (active.tagName === 'TEXTAREA' ||
-            active.isContentEditable ||
-            (active.tagName === 'INPUT' && (active as HTMLInputElement).type !== 'range'))
-      );
-
-      if (active && isEditable && !sectionRef.current?.contains(active)) {
-        return;
-      }
-
-      if (active && active.isContentEditable) {
-        if (undoPressed) {
-          const depth = Number(active.dataset.nativeUndoDepth || '0');
-          if (depth > 0) {
-            if (e.key.toLowerCase() !== 'z' && typeof document.execCommand === 'function') {
-              e.preventDefault();
-              if (document.execCommand('undo')) return;
-            } else {
-              return;
-            }
-          }
-        } else {
-          const depth = Number(active.dataset.nativeRedoDepth || '0');
-          if (depth > 0) {
-            if (
-              e.key.toLowerCase() !== 'z' &&
-              e.key.toLowerCase() !== 'y' &&
-              typeof document.execCommand === 'function'
-            ) {
-              e.preventDefault();
-              if (document.execCommand('redo')) return;
-            } else {
-              return;
-            }
-          }
-        }
-      } else if (active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
-        if (historyRef.current.past.length === 0 && undoPressed) return;
-        if (historyRef.current.future.length === 0 && redoPressed) return;
-        const depth = Number(active.dataset.nativeUndoDepth || '0');
-        if (undoPressed && depth > 0) return;
-        const redoDepth = Number(active.dataset.nativeRedoDepth || '0');
-        if (redoPressed && redoDepth > 0) return;
-      }
-
-      if (undoPressed) {
-        if (historyRef.current.past.length === 0) return;
-        e.preventDefault();
-        undoRef.current();
-      } else if (redoPressed) {
-        if (historyRef.current.future.length === 0) return;
-        e.preventDefault();
-        redoRef.current();
-      }
-    };
-
-    window.addEventListener('keydown', onUndoRedoKeyDown);
-    return () => window.removeEventListener('keydown', onUndoRedoKeyDown);
-  }, [lightboxFigure]);
-
-  const openFilePickerForSlot = (blockId: string) => {
-    pendingPickerSlotIdRef.current = blockId;
-    if (slotFileInputRef.current) {
-      slotFileInputRef.current.value = '';
-      slotFileInputRef.current.click();
-    }
+    setSelectedFigureId(null);
+    commitDocUpdate(nextNodes, null, {
+      undoMode: 'immediate',
+      immediateSave: true,
+      nextFigures,
+    });
   };
 
   useEffect(() => {
-    if (!selectedFigureBlockId || lightboxFigure) return;
+    if (!selectedFigureId || lightboxFigure) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setSelectedFigureBlockId(null);
+        setSelectedFigureId(null);
         return;
       }
       if (e.key !== 'Delete' && e.key !== 'Backspace') return;
-
       const active = document.activeElement as HTMLElement | null;
       if (active) {
         const tag = active.tagName;
-        const isTextInput =
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          active.isContentEditable ||
-          (tag === 'INPUT' && (active as HTMLInputElement).type !== 'range');
-        if (isTextInput) return;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable) {
+          return;
+        }
       }
-
-      const selectedBlock = latestRef.current.committedBlocks.find(
-        (b) => b.id === selectedFigureBlockId && b.type === 'figure'
+      const target = latestRef.current.docNodes.find(
+        (n) => n.id === selectedFigureId && n.kind === 'figure'
       );
-      if (selectedBlock) {
+      if (target) {
         e.preventDefault();
-        handleRemoveFigure(selectedBlock.id);
+        handleRemoveFigure(target.id);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedFigureBlockId, lightboxFigure]);
+  }, [selectedFigureId, lightboxFigure]);
 
-  const figureMap = new Map(figures.map((f) => [f.id, f]));
-  const isAnalyzing = analyzeProgress !== null;
+  const startFigurePointerDrag = (
+    e: ReactPointerEvent<HTMLElement>,
+    nodeId: string
+  ) => {
+    if (e.button !== 0) return;
 
-  const figureLabelByBlockId = new Map<string, string>();
-  let figureSequence = 0;
-  for (const b of committedBlocks) {
-    if (b.type !== 'figure' || !b.figureId) continue;
-    const f = figureMap.get(b.figureId);
-    if (!f || !f.image.dataUrl) continue;
-    figureSequence++;
-    figureLabelByBlockId.set(
-      b.id,
-      formatTextbookImageLabel(f.code || b.figureCode, figureSequence)
-    );
-  }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const threshold = 6;
+    let dragActive = false;
 
-  const visibleBlocks = activeFigureDrag
-    ? activeFigureDrag.baseBlocks
-    : committedBlocks;
+    const onMove = (moveEvent: PointerEvent) => {
+      if (!dragActive) {
+        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < threshold) {
+          return;
+        }
+        const curSnap = latestRef.current;
+        const startIdx = curSnap.docNodes.findIndex(
+          (n) => n.id === nodeId && n.kind === 'figure'
+        );
+        if (startIdx === -1) return;
+        const dragNode = curSnap.docNodes[startIdx] as TextbookDocFigureNode;
+        const fig = curSnap.figures.find((f) => f.id === dragNode.figureId);
+        const figEl = nodeRefs.current[nodeId];
+        if (!fig?.image.dataUrl || !figEl) return;
 
-  const documentDir = useMemo<TextDirection>(() => {
-    const sample = [
-      ...visibleBlocks.map((b) => (b.type === 'text' ? b.content || '' : b.caption || '')),
-      tailText || '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    if (!sample.trim()) return 'ltr';
-    return detectDocumentDirection(sample);
-  }, [visibleBlocks, tailText]);
+        const rect = figEl.getBoundingClientRect();
+        const startFlowTop = flowRootRef.current?.getBoundingClientRect().top ?? 0;
+        const startScrollTop = scrollContainerRef.current?.scrollTop ?? 0;
+        const curFiguresBefore = curSnap.docNodes
+          .slice(0, startIdx + 1)
+          .filter((n) => n.kind === 'figure').length;
+        const figCode = fig.code || dragNode.figureCode;
+        const imageLabel = formatTextbookImageLabel(
+          figCode,
+          Math.max(1, curFiguresBefore)
+        );
+        const baseNodes = curSnap.docNodes.filter((n) => n.id !== nodeId);
 
-  const blockHierarchyScopes = useMemo(
-    () => computeTextbookBlockHierarchy(visibleBlocks),
-    [visibleBlocks]
-  );
+        const initialDrag: ActiveFigureDragState = {
+          nodeId,
+          figureId: fig.id,
+          src: fig.image.dataUrl,
+          caption: dragNode.caption ?? fig.caption ?? '',
+          imageLabel,
+          pageNumber: fig.pageNumber,
+          figCode,
+          startRect: {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          },
+          startFlowTop,
+          startCardTopInFlow: rect.top - startFlowTop,
+          startScrollTop,
+          baseHeightPx: Math.max(88, Math.round(rect.height)),
+          baseNodes,
+          targets: null,
+          targetIdx: 0,
+        };
 
-  const activeDragTarget: LineSnapTarget | null =
-    activeFigureDrag && activeFigureDrag.lineTargets
-      ? (activeFigureDrag.lineTargets[activeFigureDrag.targetIdx] ?? null)
-      : null;
+        dragActive = true;
+        suppressFigureClickRef.current = true;
+        window.getSelection()?.removeAllRanges();
+        activeFigureDragRef.current = initialDrag;
+        setActiveFigureDrag(initialDrag);
+        setSelectedFigureId(nodeId);
+      }
 
-  const renderExactDragPlaceholder = () => {
-    if (!activeFigureDrag || !activeDragTarget) return null;
+      const curDrag = activeFigureDragRef.current;
+      if (!curDrag) return;
 
-    return (
-      <motion.div
-        key="__drag-target-slot__"
-        ref={dragPlaceholderRef}
-        layout
-        transition={SPRING_LAYOUT}
-        initial={{ opacity: 0, scale: 0.98 }}
-        animate={{ opacity: 1, scale: 1 }}
-        aria-hidden="true"
-        data-drag-placeholder="true"
-        data-target-align="full"
-        data-target-block-index={activeDragTarget.blockIndex}
-        data-target-split-offset={activeDragTarget.splitOffset}
-        style={{ height: `${Math.max(96, activeFigureDrag.baseHeightPx)}px` }}
-        className="clear-both w-full mb-4 relative rounded-lg border-2 border-dashed border-sky-500 bg-sky-50/75 dark:bg-sky-950/35 flex items-center justify-center pointer-events-none select-none"
-      >
-        <span className="inline-flex items-center rounded-md bg-white/95 dark:bg-slate-900/95 border border-sky-200 dark:border-sky-800 px-2.5 py-1 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-2xs">
-          Drop image here
-        </span>
-      </motion.div>
-    );
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (dragFloatingCardRef.current) {
+        dragFloatingCardRef.current.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(1.01)`;
+      }
+
+      const curFlowTop = flowRootRef.current?.getBoundingClientRect().top ?? curDrag.startFlowTop;
+      const cardMidY = curDrag.startRect.top + dy - curFlowTop + curDrag.startRect.height * 0.45;
+      const targets = curDrag.targets;
+      if (!targets || targets.length === 0) return;
+
+      let nextIdx = targets.length - 1;
+      for (let i = 0; i < targets.length; i++) {
+        const mid = (targets[i].top + targets[i].bottom) / 2;
+        if (cardMidY < mid) {
+          nextIdx = i;
+          break;
+        }
+      }
+
+      if (nextIdx !== curDrag.targetIdx) {
+        const updatedDrag: ActiveFigureDragState = {
+          ...curDrag,
+          targetIdx: nextIdx,
+        };
+        activeFigureDragRef.current = updatedDrag;
+        setActiveFigureDrag(updatedDrag);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (dragActive) {
+        const dragState = activeFigureDragRef.current;
+        activeFigureDragRef.current = null;
+        setActiveFigureDrag(null);
+        if (dragState && dragState.targets) {
+          const cur = latestRef.current;
+          const draggedNode = cur.docNodes.find(
+            (n) => n.id === dragState.nodeId && n.kind === 'figure'
+          );
+          if (draggedNode) {
+            const without = cur.docNodes.filter((n) => n.id !== dragState.nodeId);
+            const insertAt = Math.max(
+              0,
+              Math.min(
+                without.length,
+                dragState.targets[dragState.targetIdx]?.nodeIndex ?? without.length
+              )
+            );
+            without.splice(insertAt, 0, draggedNode);
+            commitDocUpdate(recomputeListMarkers(without), null, {
+              undoMode: 'immediate',
+              immediateSave: true,
+            });
+          }
+        }
+        requestAnimationFrame(() => {
+          suppressFigureClickRef.current = false;
+        });
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
+  // ============================================================================
+  // Drag & Drop Files / URLs / Plain Text into Canvas
+  // ============================================================================
+
   const handleExternalDragOver = (e: DragEvent<HTMLElement>) => {
-    if (
-      draggingBlockId !== null ||
-      activeFigureDrag !== null ||
-      internalDragRef.current ||
-      e.dataTransfer?.types?.includes(BLOCK_DRAG_MIME)
-    ) {
+    if (activeFigureDrag !== null) {
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
       return;
     }
     const types = Array.from(e.dataTransfer?.types || []);
@@ -3046,32 +3137,15 @@ export function TextbookTab({
       types.includes('Files') || types.includes('text/plain') || types.includes('text/uri-list');
     if (!hasDroppable) return;
     e.preventDefault();
-    setDragOverSlotBlockId(null);
-    if (!isAnalyzing) setIsDraggingFiles(true);
+    setDragOverSlotNodeId(null);
+    if (!analyzeProgress) setIsDraggingFiles(true);
   };
 
   const handleExternalDrop = (e: DragEvent<HTMLElement>) => {
-    const draggedBlock = e.dataTransfer?.getData(BLOCK_DRAG_MIME) || draggingBlockId;
-    if (draggedBlock || internalDragRef.current) {
-      e.preventDefault();
-      e.stopPropagation();
-      internalDragRef.current = false;
-      setDraggingBlockId(null);
-      setDragOverBlockId(null);
-      setDragOverSlotBlockId(null);
-      setIsDraggingFiles(false);
-      if (draggedBlock) {
-        const tailRect = tailDropZoneRef.current?.getBoundingClientRect();
-        if (tailRect && e.clientY >= tailRect.top - 12) {
-          handleMoveBlockToTail(draggedBlock);
-        }
-      }
-      return;
-    }
     e.preventDefault();
     setIsDraggingFiles(false);
-    setDragOverSlotBlockId(null);
-    if (isAnalyzing) return;
+    setDragOverSlotNodeId(null);
+    if (analyzeProgress) return;
 
     if (e.dataTransfer?.files?.length) {
       void processDroppedFiles(e.dataTransfer.files);
@@ -3085,387 +3159,139 @@ export function TextbookTab({
       return;
     }
     if (plainText && plainText.trim()) {
-      appendPlainText(plainText);
+      const sel = getCurrentOrEndSelection();
+      const res = insertPastedTextIntoDoc(
+        latestRef.current.docNodes,
+        sel,
+        plainText,
+        () => createId('tbb')
+      );
+      commitDocUpdate(res.nodes, res.selection, {
+        undoMode: 'immediate',
+        immediateSave: true,
+      });
     }
   };
 
-  type FlowRenderSegment =
-    | { kind: 'single'; block: TextbookConvertedBlock; index: number }
-    | {
-        kind: 'box';
-        boxId: string;
-        items: Array<{ block: TextbookConvertedBlock; index: number }>;
-      };
+  // ============================================================================
+  // Derived Tree & Direction Metrics
+  // ============================================================================
 
-  const flowSegments = useMemo<FlowRenderSegment[]>(() => {
-    const segs: FlowRenderSegment[] = [];
-    for (let i = 0; i < visibleBlocks.length; i++) {
-      const blk = visibleBlocks[i];
-      if (blk.boxId) {
-        const groupId = blk.boxId;
-        const items: Array<{ block: TextbookConvertedBlock; index: number }> = [];
-        while (i < visibleBlocks.length && visibleBlocks[i].boxId === groupId) {
-          items.push({ block: visibleBlocks[i], index: i });
-          i++;
-        }
-        i--;
-        segs.push({ kind: 'box', boxId: groupId, items });
-      } else {
-        segs.push({ kind: 'single', block: blk, index: i });
-      }
-    }
-    return segs;
-  }, [visibleBlocks]);
+  const visibleNodes = activeFigureDrag ? activeFigureDrag.baseNodes : docNodes;
+  const figureMap = new Map(figures.map((f) => [f.id, f]));
+  const isAnalyzing = analyzeProgress !== null;
 
-  const hierarchyTree = useMemo(
+  const figureLabelByNodeId = new Map<string, string>();
+  let figureSeq = 0;
+  for (const n of visibleNodes) {
+    if (n.kind !== 'figure' || !n.figureId) continue;
+    const f = figureMap.get(n.figureId);
+    if (!f || !f.image.dataUrl) continue;
+    figureSeq++;
+    figureLabelByNodeId.set(
+      n.id,
+      formatTextbookImageLabel(f.code || n.figureCode, figureSeq)
+    );
+  }
+
+  const documentDir = useMemo<TextDirection>(() => {
+    const sample = visibleNodes
+      .map((n) => (n.kind === 'line' ? n.text : n.caption || ''))
+      .filter(Boolean)
+      .join('\n');
+    if (!sample.trim()) return 'ltr';
+    return detectDocumentDirection(sample);
+  }, [visibleNodes]);
+
+  const visualTree = useMemo(() => buildDocVisualTree(visibleNodes), [visibleNodes]);
+
+  const isDocVisuallyEmpty = useMemo(
     () =>
-      buildHierarchyTree(flowSegments, (seg) =>
-        seg.kind === 'single' && seg.block.type === 'text'
-          ? classifyTextBlockHeadingMeta(seg.block.content || '')
-          : null
+      visibleNodes.every(
+        (n) => n.kind === 'line' && n.style === 'normal' && n.text.length === 0
       ),
-    [flowSegments]
+    [visibleNodes]
   );
 
-  const renderVisibleBlock = (
-    block: TextbookConvertedBlock,
-    idx: number,
-    insideBox: boolean,
-    hasTreeChildren = false
-  ) => {
-    const isFirst = idx === 0;
-    const isLast = idx === visibleBlocks.length - 1;
-    const isDropTarget = dragOverBlockId === block.id && draggingBlockId !== block.id;
-    const showPlaceholderBefore =
-      activeDragTarget !== null && activeDragTarget.blockIndex === idx;
-    const showWateryPredictionBefore =
-      !activeFigureDrag &&
-      isAnalyzing &&
-      analyzeProgress !== null &&
-      analyzeProgress.anchorIndex === idx;
-    const arriveStaggerIdx = arrivingBlockStagger[block.id];
-    const isMaterializing = arriveStaggerIdx !== undefined;
-    const arriveStyle = isMaterializing
-      ? ({ '--arrive-idx': arriveStaggerIdx } as CSSProperties)
-      : undefined;
+  const dragTargetNodeIndex =
+    activeFigureDrag && activeFigureDrag.targets
+      ? activeFigureDrag.targets[activeFigureDrag.targetIdx]?.nodeIndex ?? null
+      : null;
 
-    if (block.type === 'text') {
-      const nextBlock = visibleBlocks[idx + 1];
-      const nextIsText = nextBlock?.type === 'text';
-      const contentText = block.content || '';
-      const isEditingThis = editingTextBlockId === block.id;
-      const canSplit =
-        contentText.includes('\n\n') || contentText.trim().length > 16;
+  const renderExactDragPlaceholder = () => {
+    if (!activeFigureDrag) return null;
+    return (
+      <motion.div
+        key="__drag-target-slot__"
+        contentEditable={false}
+        layout
+        transition={SPRING_LAYOUT}
+        initial={{ opacity: 0, scale: 0.98 }}
+        animate={{ opacity: 1, scale: 1 }}
+        aria-hidden="true"
+        data-drag-placeholder="true"
+        style={{ height: `${Math.max(96, activeFigureDrag.baseHeightPx)}px` }}
+        className="clear-both w-full my-3 relative rounded-lg border-2 border-dashed border-sky-500 bg-sky-50/75 dark:bg-sky-950/35 flex items-center justify-center pointer-events-none select-none"
+      >
+        <span className="inline-flex items-center rounded-md bg-white/95 dark:bg-slate-900/95 border border-sky-200 dark:border-sky-800 px-2.5 py-1 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-2xs">
+          Drop image here
+        </span>
+      </motion.div>
+    );
+  };
 
-      const blockBoxSpacingClass = insideBox
-        ? 'pt-0.5 pb-0.5 mb-0'
-        : hasTreeChildren
-          ? 'pt-1 pb-0 mb-0'
-          : 'pt-1 pb-1 mb-3';
+  // ============================================================================
+  // Render Helpers for 2px Curved Boxes + Downward Rails + Figures
+  // ============================================================================
 
-      const blockScope = blockHierarchyScopes[idx];
+  const registerLineRef = (lineId: string, el: HTMLElement | null) => {
+    lineRefs.current[lineId] = el;
+  };
 
-      if (activeFigureDrag) {
-        const renderDragTextContent = (text: string) => (
-          <RichMessage
-            content={text}
-            variant="assistant"
-            bookPage
-            insideBookBox={insideBox}
-            suppressScopeRails={insideBox}
-            inQuizSection={blockScope?.isQuizSection ?? false}
-            hasTreeChildren={!insideBox && hasTreeChildren}
-            baseDir={documentDir}
-          />
-        );
-
-        if (activeDragTarget === null || activeDragTarget.blockIndex !== idx) {
-          return (
-            <div
-              key={block.id}
-              ref={(el) => {
-                blockRefs.current[block.id] = el;
-              }}
-              className={`relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2`}
-            >
-              {renderDragTextContent(contentText)}
-            </div>
-          );
-        }
-
-        if (activeDragTarget.splitOffset <= 0) {
-          return (
-            <div key={block.id} className="contents">
-              {renderExactDragPlaceholder()}
-              <div className={`relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2`}>
-                {renderDragTextContent(contentText)}
-              </div>
-            </div>
-          );
-        }
-
-        if (activeDragTarget.splitOffset >= contentText.length) {
-          return (
-            <div key={block.id} className="contents">
-              <div className={`relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2`}>
-                {renderDragTextContent(contentText)}
-              </div>
-              {renderExactDragPlaceholder()}
-            </div>
-          );
-        }
-
-        const { before, after } = resolveSplitTextParts(
-          contentText,
-          activeDragTarget.splitOffset
-        );
-        return (
-          <div key={block.id} className="contents">
-            {before ? (
-              <div className={`relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2`}>
-                {renderDragTextContent(before)}
-              </div>
-            ) : null}
-            {renderExactDragPlaceholder()}
-            {after ? (
-              <div className={`relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2`}>
-                {renderDragTextContent(after)}
-              </div>
-            ) : null}
-          </div>
-        );
-      }
-
-      return (
-        <div key={block.id} className="contents">
-          {showWateryPredictionBefore && analyzeProgress ? (
-            <WateryPredictionBlock progress={analyzeProgress} />
-          ) : null}
-          <div
-            style={arriveStyle}
-            ref={(el) => {
-              blockRefs.current[block.id] = el;
-            }}
-            onClick={(e) => {
-              if (isAnalyzing || isEditingThis) return;
-              const selText = window.getSelection()?.toString() || '';
-              if (selText.length > 0) return;
-              e.stopPropagation();
-              setSelectedFigureBlockId(null);
-              pendingFocusCoordsRef.current = { x: e.clientX, y: e.clientY };
-              setEditingTextBlockId(block.id);
-            }}
-            onDragOver={(e) => {
-              if (!draggingBlockId) return;
-              e.preventDefault();
-              if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-              setDragOverBlockId(block.id);
-            }}
-            onDrop={(e) => {
-              const srcId = e.dataTransfer?.getData(BLOCK_DRAG_MIME) || draggingBlockId;
-              if (!srcId) return;
-              e.preventDefault();
-              e.stopPropagation();
-              endInternalBlockDrag();
-              handleReorderBlocks(srcId, block.id);
-            }}
-            className={`group relative ${blockBoxSpacingClass} rounded-lg px-2 -mx-2 transition-colors ${
-              isMaterializing ? 'watery-text-materialize' : ''
-            } ${
-              isDropTarget
-                ? 'ring-2 ring-sky-500/40 bg-sky-50/40 dark:bg-sky-950/20'
-                : isEditingThis
-                  ? 'ring-1 ring-sky-400/50 dark:ring-sky-500/40 bg-sky-50/35 dark:bg-sky-950/20'
-                  : 'cursor-text'
-            }`}
-          >
-            {isEditingThis ? (
-              <SeamlessEditableText
-                blockId={block.id}
-                value={contentText}
-                ariaLabel={`Edit paragraph ${idx + 1}`}
-                placeholder="Write text for this paragraph…"
-                dir={resolveContextualDirection(contentText, documentDir, {
-                  anchorShortLabelsToDocDir: true,
-                })}
-                onChange={(nextVal, meta) => handleUpdateCommittedText(block.id, nextVal, meta)}
-                onPasteFiles={(files, offset) => {
-                  void processDroppedFiles(files, { blockId: block.id, offset });
-                }}
-                onPasteUrls={(urls, offset) => {
-                  void processWebsiteUrls(urls, { blockId: block.id, offset });
-                }}
-                onBlur={(nextVal, relatedTarget) => {
-                  const targetNode = relatedTarget as Node | null;
-                  if (
-                    targetNode &&
-                    blockRefs.current[block.id]?.contains(targetNode)
-                  ) {
-                    return;
-                  }
-                  finishEditingTextBlock(block.id, nextVal);
-                }}
-                registerRef={(el) => {
-                  editableTextRefs.current[block.id] = el;
-                }}
-              />
-            ) : (
-              <RichMessage
-                content={contentText}
-                variant="assistant"
-                bookPage
-                insideBookBox={insideBox}
-                suppressScopeRails={insideBox}
-                inQuizSection={blockScope?.isQuizSection ?? false}
-                hasTreeChildren={!insideBox && hasTreeChildren}
-                baseDir={documentDir}
-              />
-            )}
-            <div
-              contentEditable={false}
-              data-no-line-scan="true"
-              onClick={(e) => e.stopPropagation()}
-              className={`absolute -top-2.5 right-1 z-30 flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 px-1 py-0.5 shadow-xs transition-opacity ${
-                isEditingThis
-                  ? 'opacity-100 pointer-events-auto'
-                  : 'opacity-0 pointer-events-none'
-              }`}
-            >
-              <span
-                draggable
-                onDragStart={(e) => startInternalBlockDrag(e, block.id)}
-                onDragEnd={endInternalBlockDrag}
-                title="Drag to reorder"
-                className="h-5 w-5 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-grab active:cursor-grabbing"
-              >
-                <GripVertical className="w-3 h-3" />
-              </span>
-              <button
-                type="button"
-                disabled={isFirst}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleMoveBlock(block.id, 'up')}
-                aria-label="Move text block up"
-                title="Move up"
-                className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 inline-flex items-center justify-center"
-              >
-                <ArrowUp className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                disabled={isLast}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleMoveBlock(block.id, 'down')}
-                aria-label="Move text block down"
-                title="Move down"
-                className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 inline-flex items-center justify-center"
-              >
-                <ArrowDown className="w-3 h-3" />
-              </button>
-              {isEditingThis && canSplit ? (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => handleSplitTextBlock(block.id)}
-                  aria-label="Split text block"
-                  title="Split at cursor or paragraph break"
-                  className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center"
-                >
-                  <Scissors className="w-3 h-3" />
-                </button>
-              ) : null}
-              {nextIsText ? (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => handleMergeWithNext(block.id)}
-                  aria-label="Merge with next paragraph"
-                  title="Merge with next paragraph"
-                  className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center"
-                >
-                  <Merge className="w-3 h-3" />
-                </button>
-              ) : null}
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleRemoveCommittedTextBlock(block.id)}
-                aria-label="Delete paragraph"
-                title="Delete paragraph"
-                className="h-5 w-5 rounded text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center justify-center"
-              >
-                <Trash2 className="w-3 h-3" />
-              </button>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    const fig = block.figureId ? figureMap.get(block.figureId) : undefined;
+  const renderFigureNode = (node: TextbookDocFigureNode, nodeIdx: number) => {
+    const fig = node.figureId ? figureMap.get(node.figureId) : undefined;
     const hasFilledImage = Boolean(fig && fig.image.dataUrl);
-    const figCode = fig?.code || block.figureCode;
+    const figCode = fig?.code || node.figureCode;
     const imageLabel =
-      figureLabelByBlockId.get(block.id) ||
-      formatTextbookImageLabel(figCode, 1);
-    const captionValue = block.caption ?? fig?.caption ?? '';
-    const isSelected = selectedFigureBlockId === block.id;
-    const isSlotDropActive = dragOverSlotBlockId === block.id;
+      figureLabelByNodeId.get(node.id) || formatTextbookImageLabel(figCode, 1);
+    const captionValue = node.caption ?? fig?.caption ?? '';
+    const isSelected = selectedFigureId === node.id;
+    const isSlotDropActive = dragOverSlotNodeId === node.id;
+    const showPlaceholderBefore = dragTargetNodeIndex === nodeIdx;
 
     const handleBoxDragOver = (e: DragEvent<HTMLElement>) => {
-      if (
-        draggingBlockId !== null ||
-        activeFigureDrag !== null ||
-        internalDragRef.current ||
-        e.dataTransfer?.types?.includes(BLOCK_DRAG_MIME)
-      ) {
-        if (!draggingBlockId) return;
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-        setDragOverBlockId(block.id);
-        return;
-      }
+      if (activeFigureDrag !== null) return;
       const types = Array.from(e.dataTransfer?.types || []);
       if (types.includes('Files') || types.includes('text/uri-list')) {
         e.preventDefault();
         e.stopPropagation();
         if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
         setIsDraggingFiles(false);
-        setDragOverSlotBlockId(block.id);
+        setDragOverSlotNodeId(node.id);
       }
     };
 
     const handleBoxDragLeave = (e: DragEvent<HTMLElement>) => {
       if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-        setDragOverSlotBlockId((prev) => (prev === block.id ? null : prev));
+        setDragOverSlotNodeId((prev) => (prev === node.id ? null : prev));
       }
     };
 
     const handleBoxDrop = (e: DragEvent<HTMLElement>) => {
-      const srcId = e.dataTransfer?.getData(BLOCK_DRAG_MIME) || draggingBlockId;
-      if (srcId) {
-        e.preventDefault();
-        e.stopPropagation();
-        endInternalBlockDrag();
-        handleReorderBlocks(srcId, block.id);
-        return;
-      }
       e.preventDefault();
       e.stopPropagation();
-      setDragOverSlotBlockId(null);
+      setDragOverSlotNodeId(null);
       setIsDraggingFiles(false);
       if (isAnalyzing) return;
-
       const droppedFiles = Array.from(e.dataTransfer?.files || []);
       const imgFile = droppedFiles.find(isImageFile) || droppedFiles[0];
       if (imgFile) {
-        void handleFillFigureSlot(block.id, imgFile);
+        void handleFillFigureSlot(node.id, imgFile);
         return;
       }
       const clipboardFallback = clipboardPayloadToImageFiles(e.dataTransfer);
       if (clipboardFallback[0]) {
-        void handleFillFigureSlot(block.id, clipboardFallback[0]);
+        void handleFillFigureSlot(node.id, clipboardFallback[0]);
       }
     };
 
@@ -3479,99 +3305,53 @@ export function TextbookTab({
       if (pastedImages.length > 0) {
         e.preventDefault();
         e.stopPropagation();
-        void handleFillFigureSlot(block.id, pastedImages[0]);
+        void handleFillFigureSlot(node.id, pastedImages[0]);
       }
     };
 
     if (!hasFilledImage) {
       return (
-        <div key={block.id} className="contents">
+        <div key={node.id} contentEditable={false} className="select-none">
           {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
-          {showWateryPredictionBefore && analyzeProgress ? (
-            <WateryPredictionBlock progress={analyzeProgress} />
-          ) : null}
           <figure
-            style={arriveStyle}
             ref={(el) => {
-              blockRefs.current[block.id] = el;
+              nodeRefs.current[node.id] = el;
             }}
             tabIndex={0}
             aria-selected={isSelected}
-            aria-label={`Waiting image box: ${captionValue || 'Untitled figure'}. Drop an image file here, paste with Ctrl+V, or click Choose image.`}
+            aria-label={`Waiting image box: ${captionValue || 'Untitled figure'}`}
             data-figure-placeholder="true"
-            data-selected={isSelected ? 'true' : 'false'}
             onClick={(e) => {
               e.stopPropagation();
-              setSelectedFigureBlockId(block.id);
-              const t = e.target as HTMLElement | null;
-              if (t?.tagName !== 'INPUT' && t?.tagName !== 'BUTTON') {
-                e.currentTarget.focus();
-              }
+              setSelectedFigureId(node.id);
             }}
             onPaste={handleBoxPaste}
             onDragOver={handleBoxDragOver}
             onDragLeave={handleBoxDragLeave}
             onDrop={handleBoxDrop}
-            className={`group relative ${isSelected ? 'z-30' : 'z-20'} clear-both w-full ${
-              insideBox ? 'my-1.5' : 'my-4'
-            } rounded-xl border-2 transition-all focus:outline-none ${
-              isMaterializing ? 'watery-text-materialize' : ''
-            } ${
+            onKeyDown={(e) => e.stopPropagation()}
+            onCopy={(e) => e.stopPropagation()}
+            onCut={(e) => e.stopPropagation()}
+            className={`group relative my-3 rounded-[12px] border-2 transition-all focus:outline-none ${
               isSlotDropActive
-                ? 'border-solid border-sky-500 bg-sky-50/90 dark:bg-sky-950/55 ring-4 ring-sky-500/20 shadow-md scale-[1.005]'
-                : isDropTarget
-                  ? 'border-solid border-sky-500 ring-2 ring-sky-500/25 bg-sky-50/40 dark:bg-sky-950/20'
-                  : isDraggingFiles
-                    ? 'border-dashed border-sky-400 dark:border-sky-500 bg-sky-50/35 dark:bg-sky-950/20'
-                    : isSelected
-                      ? 'border-dashed border-sky-500/80 dark:border-sky-500/70 bg-sky-50/35 dark:bg-sky-950/20 ring-2 ring-sky-500/20'
-                      : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-900/50 hover:border-sky-400/80 dark:hover:border-sky-600/80'
+                ? 'border-solid border-sky-500 bg-sky-50/90 dark:bg-sky-950/55 ring-4 ring-sky-500/20'
+                : isSelected
+                  ? 'border-dashed border-sky-500 bg-sky-50/35 dark:bg-sky-950/20 ring-2 ring-sky-500/20'
+                  : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-900/50 hover:border-sky-400/80'
             }`}
           >
-            {/* Box action bar */}
             <div
               onClick={(e) => e.stopPropagation()}
               className={`absolute -top-2.5 right-2 z-30 flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 px-1 py-0.5 shadow-xs transition-opacity ${
                 isSelected
                   ? 'opacity-100 pointer-events-auto'
-                  : 'opacity-0 pointer-events-none'
+                  : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto'
               }`}
             >
-              <span
-                draggable
-                onDragStart={(e) => startInternalBlockDrag(e, block.id)}
-                onDragEnd={endInternalBlockDrag}
-                title="Drag to reorder"
-                className="h-5 w-5 inline-flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-grab active:cursor-grabbing"
-              >
-                <GripVertical className="w-3 h-3" />
-              </span>
-              <button
-                type="button"
-                disabled={isFirst}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleMoveBlock(block.id, 'up')}
-                aria-label="Move image box up"
-                title="Move up"
-                className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 inline-flex items-center justify-center"
-              >
-                <ArrowUp className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                disabled={isLast}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleMoveBlock(block.id, 'down')}
-                aria-label="Move image box down"
-                title="Move down"
-                className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 inline-flex items-center justify-center"
-              >
-                <ArrowDown className="w-3 h-3" />
-              </button>
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleRemoveFigure(block.id)}
+                onClick={() => handleRemoveFigure(node.id)}
                 aria-label="Remove image box"
                 title="Remove image box"
                 className="h-5 w-5 rounded text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center justify-center"
@@ -3580,61 +3360,43 @@ export function TextbookTab({
               </button>
             </div>
 
-            <div
-              className={`${
-                insideBox ? 'px-3 py-4 sm:py-5' : 'px-4 py-6 sm:py-7'
-              } flex flex-col items-center justify-center text-center gap-2.5 cursor-pointer`}
-            >
-              <div
-                className={`w-10 h-10 rounded-xl border flex items-center justify-center transition-colors ${
-                  isSlotDropActive
-                    ? 'bg-sky-500 text-white border-sky-500'
-                    : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-sky-600 dark:text-sky-400 shadow-2xs'
-                }`}
-              >
-                <ImagePlus className="w-5 h-5" />
+            <div className="px-4 py-6 flex flex-col items-center justify-center text-center gap-2">
+              <div className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 flex items-center justify-center text-sky-600 dark:text-sky-400">
+                <ImagePlus className="w-4.5 h-4.5" />
               </div>
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  {isSlotDropActive
-                    ? 'Drop image into this box'
-                    : 'Waiting for your image'}
-                </p>
-                <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                  Drop an image directly in this box, press{' '}
-                  <kbd className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[10px]">
-                    Ctrl+V
-                  </kbd>
-                  , or{' '}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openFilePickerForSlot(block.id);
-                    }}
-                    className="font-semibold text-sky-600 dark:text-sky-400 hover:underline focus:outline-none cursor-pointer"
-                  >
-                    choose image
-                  </button>
-                </p>
-              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Drop an image here, press{' '}
+                <kbd className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[10px]">
+                  Ctrl+V
+                </kbd>
+                , or{' '}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openFilePickerForSlot(node.id);
+                  }}
+                  className="font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                >
+                  choose image
+                </button>
+              </p>
             </div>
 
-            {/* Subtitle footer directly under the waiting image slot */}
-            <figcaption className="border-t border-slate-200/80 dark:border-slate-700/70 bg-white/75 dark:bg-slate-900/75 rounded-b-[10px] px-3 py-2 flex items-center gap-2">
+            <figcaption className="border-t border-slate-200/80 dark:border-slate-700/70 bg-white/75 dark:bg-slate-900/75 rounded-b-[10px] px-3 py-1.5">
               <input
                 type="text"
                 dir="auto"
                 aria-label="Image box subtitle"
-                title={captionValue || 'Image subtitle'}
                 value={captionValue}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setSelectedFigureBlockId(block.id);
+                  setSelectedFigureId(node.id);
                 }}
-                onChange={(e) => handleUpdateFigureCaption(block.id, e.target.value)}
+                onKeyDown={(e) => e.stopPropagation()}
+                onChange={(e) => handleUpdateFigureCaption(node.id, e.target.value)}
                 placeholder="Add subtitle for this image…"
-                className="bidi-plaintext w-full bg-transparent text-xs font-medium text-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 text-center rounded px-1.5 py-0.5 border border-transparent hover:border-slate-200 dark:hover:border-slate-700 focus:border-sky-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
+                className="bidi-plaintext w-full bg-transparent text-xs font-medium text-slate-700 dark:text-slate-200 placeholder:text-slate-400 text-center rounded px-1.5 py-0.5 focus:outline-none focus:bg-white dark:focus:bg-slate-900"
               />
             </figcaption>
           </figure>
@@ -3643,63 +3405,50 @@ export function TextbookTab({
     }
 
     return (
-      <div key={block.id} className="contents">
+      <div key={node.id} contentEditable={false} className="select-none">
         {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
-        {showWateryPredictionBefore && analyzeProgress ? (
-          <WateryPredictionBlock progress={analyzeProgress} />
-        ) : null}
         <motion.figure
-          style={arriveStyle}
-          layout={Boolean(activeFigureDrag) ? false : true}
+          layout={!activeFigureDrag}
           transition={{ layout: SPRING_LAYOUT }}
           ref={(el) => {
-            blockRefs.current[block.id] = el;
+            nodeRefs.current[node.id] = el;
           }}
           tabIndex={0}
           aria-selected={isSelected}
-          aria-label={`${captionValue || imageLabel}. Click to select, hold and drag to reorder, double-click to zoom, drop or paste an image to replace, or press Delete to remove.`}
+          aria-label={`${captionValue || imageLabel}`}
           data-figure-code={figCode || ''}
           data-figure-label={imageLabel}
-          data-figure-align="full"
-          data-figure-width={100}
-          data-selected={isSelected ? 'true' : 'false'}
           onClick={(e) => {
             e.stopPropagation();
-            setSelectedFigureBlockId(block.id);
-            const t = e.target as HTMLElement | null;
-            if (t?.tagName !== 'INPUT' && t?.tagName !== 'BUTTON') {
-              e.currentTarget.focus();
-            }
+            setSelectedFigureId(node.id);
           }}
           onPaste={handleBoxPaste}
           onDragOver={handleBoxDragOver}
           onDragLeave={handleBoxDragLeave}
           onDrop={handleBoxDrop}
-          className={`group relative ${isSelected ? 'z-30' : 'z-20'} clear-both w-full ${
-            insideBox ? 'my-1.5' : 'my-4'
-          } rounded-xl border bg-white dark:bg-slate-950 overflow-visible focus:outline-none transition-all ${
-            isMaterializing ? 'watery-text-materialize' : ''
-          } ${
+          onKeyDown={(e) => e.stopPropagation()}
+          onCopy={(e) => e.stopPropagation()}
+          onCut={(e) => e.stopPropagation()}
+          className={`group relative my-3 rounded-[12px] border-2 bg-white dark:bg-slate-950 overflow-visible focus:outline-none transition-all ${
             isSlotDropActive
-              ? 'border-sky-500 ring-4 ring-sky-500/25 shadow-md'
-              : isDropTarget || isSelected
-                ? 'border-sky-500 ring-2 ring-sky-500/25 shadow-sm'
-                : 'border-slate-200 dark:border-slate-700/80 hover:border-slate-300 dark:hover:border-slate-600 shadow-2xs'
+              ? 'border-sky-500 ring-4 ring-sky-500/20'
+              : isSelected
+                ? 'border-sky-500 ring-2 ring-sky-500/20 shadow-sm'
+                : 'border-slate-200 dark:border-slate-700/80 hover:border-slate-300 dark:hover:border-slate-600'
           }`}
         >
-          {/* Filled figure action bar */}
           <div
             onClick={(e) => e.stopPropagation()}
             className={`absolute -top-2.5 right-2 z-30 flex items-center gap-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 px-1 py-0.5 shadow-xs transition-opacity ${
               isSelected
                 ? 'opacity-100 pointer-events-auto'
-                : 'opacity-0 pointer-events-none'
+                : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto'
             }`}
           >
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => openFilePickerForSlot(block.id)}
+              onClick={() => openFilePickerForSlot(node.id)}
               aria-label="Replace image"
               title="Replace image"
               className="h-5 px-1.5 rounded text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1"
@@ -3710,9 +3459,9 @@ export function TextbookTab({
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleClearFigureImage(block.id)}
-              aria-label="Clear image back to placeholder box"
-              title="Clear image (keep placeholder box)"
+              onClick={() => handleClearFigureImage(node.id)}
+              aria-label="Clear image"
+              title="Clear image"
               className="h-5 w-5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center"
             >
               <RotateCcw className="w-3 h-3" />
@@ -3720,7 +3469,7 @@ export function TextbookTab({
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleRemoveFigure(block.id)}
+              onClick={() => handleRemoveFigure(node.id)}
               aria-label="Remove image box"
               title="Remove image box"
               className="h-5 w-5 rounded text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center justify-center"
@@ -3729,20 +3478,14 @@ export function TextbookTab({
             </button>
           </div>
 
-          <div className={insideBox ? 'p-2' : 'p-2.5'}>
+          <div className="p-2.5">
             <button
               type="button"
-              onPointerDown={(e) => startFigurePointerDrag(e, block.id, false)}
-              aria-label={
-                isSelected
-                  ? `${captionValue || imageLabel} selected. Hold and drag to move, double-click to zoom, or press Delete to remove.`
-                  : `Select or hold to move ${captionValue || imageLabel}`
-              }
+              onPointerDown={(e) => startFigurePointerDrag(e, node.id)}
               onClick={(e) => {
                 e.stopPropagation();
                 if (suppressFigureClickRef.current) return;
-                setSelectedFigureBlockId(block.id);
-                (e.currentTarget.closest('figure') as HTMLElement | null)?.focus();
+                setSelectedFigureId(node.id);
               }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
@@ -3752,34 +3495,31 @@ export function TextbookTab({
                   label: imageLabel,
                 });
               }}
-              className="block w-full overflow-hidden rounded-md bg-slate-50/50 dark:bg-slate-950 focus-visible:outline-2 focus-visible:outline-sky-500 cursor-grab active:cursor-grabbing select-none"
+              className="block w-full overflow-hidden rounded-md bg-slate-50/50 dark:bg-slate-950 cursor-grab active:cursor-grabbing select-none"
             >
               <img
                 src={fig!.image.dataUrl}
                 alt={captionValue || imageLabel}
                 draggable={false}
                 referrerPolicy="no-referrer"
-                className={`w-full ${
-                  insideBox ? 'max-h-[20rem]' : 'max-h-[26rem]'
-                } object-contain select-none pointer-events-none`}
+                className="w-full max-h-[26rem] object-contain select-none pointer-events-none"
               />
             </button>
 
-            {/* Clean descriptive subtitle directly under the full-width image */}
             <figcaption className="mt-1.5 flex items-center text-xs">
               <input
                 type="text"
                 dir="auto"
                 aria-label={`Title for ${imageLabel}`}
-                title={captionValue || imageLabel}
                 value={captionValue}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setSelectedFigureBlockId(block.id);
+                  setSelectedFigureId(node.id);
                 }}
-                onChange={(e) => handleUpdateFigureCaption(block.id, e.target.value)}
+                onKeyDown={(e) => e.stopPropagation()}
+                onChange={(e) => handleUpdateFigureCaption(node.id, e.target.value)}
                 placeholder="Add subtitle under image…"
-                className="bidi-plaintext w-full bg-transparent text-xs text-slate-600 dark:text-slate-300 placeholder:text-slate-400 dark:placeholder:text-slate-500 text-center rounded px-1 py-0.5 border border-transparent hover:border-slate-200 dark:hover:border-slate-700 focus:border-sky-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
+                className="bidi-plaintext w-full bg-transparent text-xs text-slate-600 dark:text-slate-300 placeholder:text-slate-400 text-center rounded px-1 py-0.5 focus:outline-none focus:bg-white dark:focus:bg-slate-900"
               />
             </figcaption>
           </div>
@@ -3788,328 +3528,865 @@ export function TextbookTab({
     );
   };
 
-  return (
-    <>
-    <input
-      ref={slotFileInputRef}
-      type="file"
-      accept="image/*,.heic,.heif,.avif,.tiff,.tif,.bmp,.webp,.svg,.gif,.png,.jpg,.jpeg"
-      className="hidden"
-      onChange={(e) => {
-        const file = e.target.files?.[0];
-        const targetBlockId = pendingPickerSlotIdRef.current;
-        pendingPickerSlotIdRef.current = null;
-        if (file && targetBlockId) {
-          void handleFillFigureSlot(targetBlockId, file);
-        }
-      }}
-    />
-    <input
-      ref={textbookFileInputRef}
-      type="file"
-      multiple
-      accept={ACCEPTED_TEXTBOOK_FILE_INPUT}
-      aria-label="Upload textbook files"
-      className="hidden"
-      onChange={(e) => {
-        if (e.target.files?.length) {
-          void processDroppedFiles(e.target.files);
-        }
-        e.target.value = '';
-      }}
-    />
-    <section
-      ref={sectionRef}
-      aria-label="Textbook"
-      onPaste={handlePaste}
-      onDragStartCapture={(e) => {
-        const target = e.target as HTMLElement | null;
-        if (!target) return;
-        if (
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'INPUT' ||
-          target.isContentEditable
-        ) {
-          return;
-        }
-        internalDragRef.current = true;
-        setIsDraggingFiles(false);
-        setDragOverSlotBlockId(null);
-      }}
-      onDragOver={handleExternalDragOver}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-          setIsDraggingFiles(false);
-          setDragOverSlotBlockId(null);
-        }
-      }}
-      onDrop={handleExternalDrop}
-      className={`@container relative flex-1 min-h-0 w-full flex flex-col bg-white dark:bg-slate-900 overflow-hidden transition-colors ${
-        isDraggingFiles && !dragOverSlotBlockId ? 'ring-2 ring-inset ring-sky-500/50' : ''
-      }`}
-    >
-      {/* Non-blocking top banner when dragging files around the book page (never covers image boxes) */}
-      {isDraggingFiles && !isAnalyzing && !dragOverSlotBlockId ? (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute top-14 inset-x-0 z-30 flex justify-center px-4"
-        >
-          <div className="inline-flex items-center gap-2 rounded-full border border-sky-300/90 dark:border-sky-700 bg-white/95 dark:bg-slate-900/95 px-3.5 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-md backdrop-blur-xs">
-            <ImagePlus className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              Drop PDFs, images, Word (.docx), or text files to add to textbook, or drop an image inside an image box
-            </span>
+  const formatDisplayListBadge = (
+    style: TextbookDocLineStyle,
+    rawMarker?: string
+  ): string => {
+    if (style === 'bullet') return '•';
+    const raw = rawMarker || (style === 'alpha_fa' ? 'الف' : style === 'alpha_en' ? 'a' : '1');
+    return raw.replace(/[.)\-–:\s]+$/g, '') || raw;
+  };
+
+  const renderLineInner = (
+    line: TextbookDocLineNode,
+    lineIndex: number,
+    tier: ReturnType<typeof getHierarchyTierTheme>,
+    showDownwardConnectorFromBadge = false
+  ) => {
+    const lineDir = resolveContextualDirection(line.text || '', documentDir, {
+      anchorShortLabelsToDocDir: true,
+    });
+    const arriveIdx = arrivingNodeStagger[line.id];
+    const arriveClass = arriveIdx !== undefined ? 'watery-text-materialize' : '';
+    const arriveStyle =
+      arriveIdx !== undefined
+        ? ({ '--arrive-idx': arriveIdx } as CSSProperties)
+        : undefined;
+    const showPlaceholderBefore = dragTargetNodeIndex === lineIndex;
+
+    // 1) Framed Headings (`h1` Blue, `h2` Purple, `h3` Emerald, `h4` Amber — ALL uniform 2px curved box)
+    if (isHeadingStyle(line.style)) {
+      return (
+        <div key={line.id} className={arriveClass} style={arriveStyle}>
+          {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+          <div
+            ref={(el) => {
+              nodeRefs.current[line.id] = el;
+            }}
+            dir={documentDir}
+            data-heading-tier={line.style}
+            className={`textbook-curved-box ${tier.boxClass} px-3.5 py-2 sm:px-4 sm:py-2.5`}
+          >
+            <EditableLineText
+              lineId={line.id}
+              text={line.text}
+              boldRanges={line.boldRanges}
+              dir={lineDir}
+              className={tier.headingTextClass}
+              registerLineRef={registerLineRef}
+            />
           </div>
         </div>
-      ) : null}
+      );
+    }
 
-      {/* Full-panel Document Canvas matching NotesTab spacing & edge-to-edge layout */}
-      <div
-        ref={scrollContainerRef}
-        onClick={(e) => {
-          if (isAnalyzing) return;
-          const target = e.target as HTMLElement | null;
-          if (!target?.closest('figure')) {
-            setSelectedFigureBlockId(null);
-          }
-          if (
-            editingTextBlockId &&
-            (e.target === e.currentTarget ||
-              e.target === pageSheetRef.current ||
-              e.target === flowRootRef.current)
-          ) {
-            finishEditingTextBlock(editingTextBlockId);
-          }
-        }}
-        className={`doc-scroll relative flex-1 min-h-0 overflow-y-auto bg-white dark:bg-slate-900 px-6 sm:px-8 pt-14 pb-6 transition-colors ${
-          isDraggingFiles && !dragOverSlotBlockId ? 'bg-sky-50/25 dark:bg-sky-950/15' : ''
-        }`}
-      >
+    // 2) List Items (`1. 2. 3.`, `a. b. c.`, `الف. ب. ج.`, `•`) with 2px curved marker badge
+    if (isListStyle(line.style)) {
+      const markerLabel = formatDisplayListBadge(line.style, line.marker);
+      const badgeDir = line.style === 'alpha_fa' ? 'rtl' : 'ltr';
+      return (
+        <div key={line.id} className={arriveClass} style={arriveStyle}>
+          {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+          <div
+            ref={(el) => {
+              nodeRefs.current[line.id] = el;
+            }}
+            dir={documentDir}
+            data-list-style={line.style}
+            className="relative flex items-start gap-2.5 py-0.5"
+          >
+            {showDownwardConnectorFromBadge ? (
+              <span
+                contentEditable={false}
+                aria-hidden="true"
+                className={`pointer-events-none select-none absolute top-[26px] bottom-0 start-[11px] w-[2px] ${tier.railClass}`}
+              />
+            ) : null}
+            <span
+              contentEditable={false}
+              aria-hidden="true"
+              dir={badgeDir}
+              className={`textbook-list-badge relative shrink-0 mt-[2px] min-w-[24px] h-[24px] px-1.5 inline-flex items-center justify-center text-[12px] font-bold leading-none select-none ${tier.badgeClass}`}
+            >
+              {markerLabel}
+            </span>
+            <div className="min-w-0 flex-1 pt-[1px]">
+              <EditableLineText
+                lineId={line.id}
+                text={line.text}
+                boldRanges={line.boldRanges}
+                dir={lineDir}
+                className="text-[15.5px] leading-[1.72] text-slate-900 dark:text-slate-100"
+                registerLineRef={registerLineRef}
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // 3) Quote / Semantic Callout box (exact 2px curved frame matching heading thickness & radius)
+    if (line.style === 'quote') {
+      const calloutTheme = getCalloutTheme(line.boxVariant);
+      return (
+        <div key={line.id} className={arriveClass} style={arriveStyle}>
+          {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+          <div
+            ref={(el) => {
+              nodeRefs.current[line.id] = el;
+            }}
+            dir={documentDir}
+            className={`textbook-curved-box ${calloutTheme.boxClass} px-3.5 py-2 my-0.5`}
+          >
+            <EditableLineText
+              lineId={line.id}
+              text={line.text}
+              boldRanges={line.boldRanges}
+              dir={lineDir}
+              className={`text-[15px] leading-[1.72] ${calloutTheme.textClass}`}
+              registerLineRef={registerLineRef}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    // 4) Normal Connected Text Line
+    return (
+      <div key={line.id} className={arriveClass} style={arriveStyle}>
+        {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
         <div
-          ref={pageSheetRef}
-          className="w-full min-h-full space-y-4"
+          ref={(el) => {
+            nodeRefs.current[line.id] = el;
+          }}
+          dir={documentDir}
+          className="py-[1px]"
         >
+          <EditableLineText
+            lineId={line.id}
+            text={line.text}
+            boldRanges={line.boldRanges}
+            dir={lineDir}
+            className="text-[15.5px] leading-[1.76] text-slate-900 dark:text-slate-100"
+            registerLineRef={registerLineRef}
+          />
+        </div>
+      </div>
+    );
+  };
 
-          {saveError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+  const renderVisualTreeNode = (vNode: DocVisualTreeNode) => {
+    if (vNode.kind === 'callout') {
+      const calloutTheme = getCalloutTheme(vNode.boxVariant);
+      const firstLine = vNode.lines[0]?.node;
+      const arriveIdx = firstLine ? arrivingNodeStagger[firstLine.id] : undefined;
+      const arriveClass = arriveIdx !== undefined ? 'watery-text-materialize' : '';
+      const arriveStyle =
+        arriveIdx !== undefined
+          ? ({ '--arrive-idx': arriveIdx } as CSSProperties)
+          : undefined;
+      const extraIndentPx = vNode.depth > 0 ? Math.min(vNode.depth, 4) * 4 : 0;
+
+      return (
+        <div
+          key={`callout_${vNode.id}`}
+          className={arriveClass}
+          style={{
+            ...arriveStyle,
+            ...(extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : {}),
+          }}
+        >
+          <div
+            dir={documentDir}
+            data-callout-variant={vNode.boxVariant}
+            className={`textbook-curved-box ${calloutTheme.boxClass} px-3.5 py-2.5 my-1.5 space-y-1`}
+          >
+            {vNode.lines.map((item) => {
+              const lineDir = resolveContextualDirection(item.node.text || '', documentDir, {
+                anchorShortLabelsToDocDir: true,
+              });
+              const showPlaceholderBefore = dragTargetNodeIndex === item.nodeIndex;
+              return (
+                <div
+                  key={item.node.id}
+                  ref={(el) => {
+                    nodeRefs.current[item.node.id] = el;
+                  }}
+                >
+                  {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+                  <EditableLineText
+                    lineId={item.node.id}
+                    text={item.node.text}
+                    boldRanges={item.node.boldRanges}
+                    dir={lineDir}
+                    className={`text-[15px] leading-[1.72] ${calloutTheme.textClass}`}
+                    registerLineRef={registerLineRef}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    if (vNode.kind === 'table') {
+      const colCount = Math.max(
+        vNode.headers.length,
+        vNode.alignments.length,
+        vNode.rows.reduce((m, r) => Math.max(m, r.cells.length), 0)
+      );
+      const paddedHeaders = Array.from({ length: colCount }, (_, idx) =>
+        vNode.headers[idx] ?? { text: '' }
+      );
+      const colAlignClass = (cIdx: number) => {
+        const align = vNode.alignments[cIdx] ?? 'start';
+        if (align === 'center') return 'text-center';
+        if (align === 'right') return 'text-right';
+        return 'text-start';
+      };
+      const tableDir = resolveContextualDirection(
+        paddedHeaders.map((h) => h.text).join(' '),
+        documentDir,
+        { anchorShortLabelsToDocDir: true }
+      );
+      const extraIndentPx = vNode.depth > 0 ? Math.min(vNode.depth, 4) * 4 : 0;
+      const showPlaceholderBefore = dragTargetNodeIndex === vNode.headerNodeIndex;
+      const tableTsvCopy = [
+        paddedHeaders.map((h) => h.text).join('\t'),
+        ...vNode.rows.map((r) =>
+          Array.from({ length: colCount }, (_, idx) => r.cells[idx]?.text ?? '').join('\t')
+        ),
+      ].join('\n');
+
+      return (
+        <div
+          key={`tbl_${vNode.id}`}
+          contentEditable={false}
+          style={extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : undefined}
+        >
+          {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+          <div
+            ref={(el) => {
+              nodeRefs.current[vNode.headerNode.id] = el;
+            }}
+            dir={tableDir}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+            className="textbook-curved-box group relative my-2 overflow-x-auto border-slate-300/90 dark:border-slate-700/85 bg-white dark:bg-slate-900/75 select-text"
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigator.clipboard?.writeText(tableTsvCopy);
+              }}
+              aria-label="Copy table"
+              title="Copy table"
+              className="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity absolute top-1.5 end-1.5 z-10 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white shadow-2xs cursor-pointer"
             >
-              <span>{saveError}</span>
-              <button
-                type="button"
-                onClick={() => setSaveError(null)}
-                aria-label="Dismiss save error"
-                className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-900/60"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : null}
-
-          {analyzeNotice ? (
-            <div
-              role="status"
-              className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300"
-            >
-              <span>{analyzeNotice}</span>
-              <button
-                type="button"
-                onClick={() => setAnalyzeNotice(null)}
-                aria-label="Dismiss message"
-                className="p-0.5 rounded hover:bg-amber-100 dark:hover:bg-amber-900/60"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : null}
-
-          <div ref={flowRootRef} className="flow-root">
-              {(() => {
-                const renderHierarchyNode = (
-                  node: HierarchyTreeNode<FlowRenderSegment>
-                ) => {
-                  if (node.kind === 'leaf') {
-                    const seg = node.item;
-                    if (seg.kind === 'single') {
-                      return renderVisibleBlock(seg.block, seg.index, false, false);
-                    }
-                    const boxSample = seg.items
-                      .map((item) => item.block.content || item.block.caption || '')
-                      .join(' ');
-                    const boxDir = resolveContextualDirection(boxSample, documentDir, {
+              <Copy className="w-3 h-3" />
+              <span>Copy</span>
+            </button>
+            <table className="w-full border-collapse text-[13.5px] sm:text-[14px] tabular-nums">
+              <thead>
+                <tr className="bg-slate-100/90 dark:bg-slate-800/85 border-b border-slate-200 dark:border-slate-700">
+                  {paddedHeaders.map((h, hIdx) => {
+                    const hDir = resolveContextualDirection(h.text, tableDir, {
                       anchorShortLabelsToDocDir: true,
                     });
-                    const resolvedBoxVariant = classifyBoxGroupVariant(
-                      seg.items.map((item) => item.block.content || ''),
-                      seg.items.find((item) => item.block.boxVariant)?.block.boxVariant
-                    );
                     return (
-                      <div
-                        key={`boxwrap_${seg.boxId}`}
-                        dir={boxDir}
-                        data-book-box-id={seg.boxId}
-                        data-box-variant={resolvedBoxVariant}
-                        className={`rich-block-enter my-3 rounded-xl border ${getBookBoxCardClasses(
-                          resolvedBoxVariant
-                        )} px-4 py-3 space-y-2 text-[14.5px] leading-[1.75]`}
+                      <th
+                        key={hIdx}
+                        dir={hDir}
+                        className={`px-3.5 py-2.5 font-semibold align-bottom text-slate-900 dark:text-slate-100 border-e border-slate-200/75 dark:border-slate-700/75 last:border-e-0 leading-relaxed ${colAlignClass(
+                          hIdx
+                        )}`}
                       >
-                        {seg.items.map((item) =>
-                          renderVisibleBlock(item.block, item.index, true, false)
-                        )}
-                      </div>
+                        <EditableTableCell
+                          cell={h}
+                          dir={hDir}
+                          isHeader={true}
+                          alignClass={colAlignClass(hIdx)}
+                          onCommit={(nextText) =>
+                            handleUpdateTableCell(
+                              vNode.headerNode.id,
+                              paddedHeaders,
+                              hIdx,
+                              colCount,
+                              nextText
+                            )
+                          }
+                        />
+                      </th>
                     );
-                  }
-
-                  const headingSeg = node.headingItem;
-                  if (headingSeg.kind !== 'single') return null;
-                  const groupHasChildren = node.children.length > 0;
-                  return (
-                    <div
-                      key={`group_${headingSeg.block.id}`}
-                      className="flow-root"
-                    >
-                      {renderVisibleBlock(
-                        headingSeg.block,
-                        headingSeg.index,
-                        false,
-                        groupHasChildren
-                      )}
-                      {groupHasChildren ? (
-                        <HierarchyGroupWrap
-                          level={node.level}
-                          headingVariant={node.headingVariant}
-                          dir={documentDir}
+                  })}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/75 dark:divide-slate-800/80">
+                {vNode.rows.map((row) => (
+                  <tr
+                    key={row.node.id}
+                    className="even:bg-slate-50/55 dark:even:bg-slate-800/30 transition-colors hover:bg-sky-50/35 dark:hover:bg-sky-950/20"
+                  >
+                    {paddedHeaders.map((_, cIdx) => {
+                      const cell = row.cells[cIdx] ?? { text: '' };
+                      const cellDir = resolveContextualDirection(cell.text, tableDir, {
+                        anchorShortLabelsToDocDir: true,
+                      });
+                      return (
+                        <td
+                          key={cIdx}
+                          dir={cellDir}
+                          className={`px-3.5 py-2.5 align-top leading-relaxed text-slate-800 dark:text-slate-200 border-e border-slate-200/60 dark:border-slate-800/75 last:border-e-0 ${colAlignClass(
+                            cIdx
+                          )}`}
                         >
-                          {node.children.map(renderHierarchyNode)}
-                        </HierarchyGroupWrap>
-                      ) : null}
-                    </div>
-                  );
-                };
+                          <EditableTableCell
+                            cell={cell}
+                            dir={cellDir}
+                            isHeader={false}
+                            alignClass={colAlignClass(cIdx)}
+                            onCommit={(nextText) =>
+                              handleUpdateTableCell(
+                                row.node.id,
+                                row.cells,
+                                cIdx,
+                                colCount,
+                                nextText
+                              )
+                            }
+                          />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
 
-                return hierarchyTree.map(renderHierarchyNode);
-              })()}
+    if (vNode.kind === 'diagram') {
+      const extraIndentPx = vNode.depth > 0 ? Math.min(vNode.depth, 4) * 4 : 0;
+      const firstSource = vNode.sourceNodes[0];
+      const showPlaceholderBefore =
+        firstSource ? dragTargetNodeIndex === firstSource.nodeIndex : false;
+      return (
+        <div
+          key={`diag_${vNode.id}`}
+          ref={(el) => {
+            if (firstSource) nodeRefs.current[firstSource.node.id] = el;
+          }}
+          style={extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : undefined}
+        >
+          {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
+          <TextbookDiagramCard label={vNode.label} content={vNode.content} />
+        </div>
+      );
+    }
 
-                {activeDragTarget && activeDragTarget.blockIndex >= visibleBlocks.length
+    if (vNode.kind === 'leaf') {
+      if (vNode.node.kind === 'figure') {
+        return renderFigureNode(vNode.node, vNode.nodeIndex);
+      }
+      const extraIndentPx =
+        !isHeadingStyle(vNode.node.style) && vNode.depth > 0 ? Math.min(vNode.depth, 4) * 4 : 0;
+      const rendered = renderLineInner(vNode.node, vNode.nodeIndex, vNode.tier, false);
+      if (extraIndentPx > 0) {
+        return (
+          <div key={vNode.node.id} style={{ paddingInlineStart: `${extraIndentPx}px` }}>
+            {rendered}
+          </div>
+        );
+      }
+      return rendered;
+    }
+
+    const { parent, parentIndex, tier, children } = vNode;
+    const isHeadingParent = isHeadingStyle(parent.style);
+
+    if (isHeadingParent) {
+      if (parent.style === 'h1') {
+        return (
+          <div
+            key={`grp_${parent.id}`}
+            dir={documentDir}
+            className="my-1.5"
+          >
+            {renderLineInner(parent, parentIndex, tier, false)}
+            {children.length > 0 ? (
+              <div className="pt-2 space-y-1.5">{children.map(renderVisualTreeNode)}</div>
+            ) : null}
+          </div>
+        );
+      }
+
+      return (
+        <div
+          key={`grp_${parent.id}`}
+          dir={documentDir}
+          className="my-1.5"
+        >
+          {renderLineInner(parent, parentIndex, tier, false)}
+          {children.length > 0 ? (
+            <div className="relative ps-5 sm:ps-6 pt-2 pb-1">
+              <div
+                contentEditable={false}
+                aria-hidden="true"
+                className={`pointer-events-none select-none absolute top-[-2px] bottom-1 start-[14px] w-[2px] rounded-b-full ${tier.railClass}`}
+              />
+              <div className="space-y-1.5">{children.map(renderVisualTreeNode)}</div>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    const parentRailClass =
+      parent.style === 'quote'
+        ? getCalloutTheme(parent.boxVariant).railClass
+        : tier.railClass;
+
+    // List / Quote parent with nested child sub-items/sub-categories:
+    // 2px vertical rail emerges directly beneath the 24px badge (centered at start-[11px])
+    return (
+      <div key={`grp_${parent.id}`} dir={documentDir}>
+        {renderLineInner(parent, parentIndex, tier, children.length > 0)}
+        {children.length > 0 ? (
+          <div className="relative ps-7 pt-1 pb-0.5">
+            <div
+              contentEditable={false}
+              aria-hidden="true"
+              className={`pointer-events-none select-none absolute top-0 bottom-1 start-[11px] w-[2px] rounded-b-full ${parentRailClass}`}
+            />
+            <div className="space-y-1">{children.map(renderVisualTreeNode)}</div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <>
+      <input
+        ref={slotFileInputRef}
+        type="file"
+        accept="image/*,.heic,.heif,.avif,.tiff,.tif,.bmp,.webp,.svg,.gif,.png,.jpg,.jpeg"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          const targetNodeId = pendingPickerSlotIdRef.current;
+          pendingPickerSlotIdRef.current = null;
+          if (file && targetNodeId) {
+            void handleFillFigureSlot(targetNodeId, file);
+          }
+        }}
+      />
+      <input
+        ref={textbookFileInputRef}
+        type="file"
+        multiple
+        accept={ACCEPTED_TEXTBOOK_FILE_INPUT}
+        aria-label="Upload textbook files"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void processDroppedFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      <section
+        ref={sectionRef}
+        aria-label="Textbook"
+        onDragOver={handleExternalDragOver}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setIsDraggingFiles(false);
+            setDragOverSlotNodeId(null);
+          }
+        }}
+        onDrop={handleExternalDrop}
+        className={`@container relative flex-1 min-h-0 w-full flex flex-col bg-white dark:bg-slate-900 overflow-hidden transition-colors ${
+          isDraggingFiles && !dragOverSlotNodeId ? 'ring-2 ring-inset ring-sky-500/50' : ''
+        }`}
+      >
+        {isDraggingFiles && !isAnalyzing && !dragOverSlotNodeId ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-4 inset-x-0 z-30 flex justify-center px-4"
+          >
+            <div className="inline-flex items-center gap-2 rounded-lg border border-sky-300/90 dark:border-sky-700 bg-white/95 dark:bg-slate-900/95 px-3.5 py-1.5 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-md backdrop-blur-xs">
+              <ImagePlus className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Drop PDFs, images, Word (.docx), or text files to add to textbook
+              </span>
+            </div>
+          </div>
+        ) : null}
+
+        <div
+          ref={scrollContainerRef}
+          onClick={(e) => {
+            if (isAnalyzing) return;
+            const target = e.target as HTMLElement | null;
+            if (!target?.closest('figure')) {
+              setSelectedFigureId(null);
+            }
+            // Clicking empty canvas space below lines focuses the last line so typing works anywhere
+            if (e.target === e.currentTarget || e.target === flowRootRef.current) {
+              const bounds = getAllLineBounds(latestRef.current.docNodes);
+              if (bounds) {
+                restoreDomSelectionInCanvas(
+                  flowRootRef.current,
+                  latestRef.current.docNodes,
+                  lineRefs.current,
+                  {
+                    startLineIdx: bounds.lastIdx,
+                    startOffset: bounds.lastLen,
+                    endLineIdx: bounds.lastIdx,
+                    endOffset: bounds.lastLen,
+                  }
+                );
+              }
+            }
+          }}
+          className={`doc-scroll relative flex-1 min-h-0 overflow-y-auto bg-white dark:bg-slate-900 px-6 sm:px-8 pt-4 pb-10 transition-colors ${
+            isDraggingFiles && !dragOverSlotNodeId ? 'bg-sky-50/25 dark:bg-sky-950/15' : ''
+          }`}
+        >
+          <div className="w-full min-h-full space-y-4">
+            {saveError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-3 py-2 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+              >
+                <span>{saveError}</span>
+                <button
+                  type="button"
+                  onClick={() => setSaveError(null)}
+                  aria-label="Dismiss save error"
+                  className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-900/60"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : null}
+
+            {analyzeNotice ? (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300"
+              >
+                <span>{analyzeNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAnalyzeNotice(null)}
+                  aria-label="Dismiss message"
+                  className="p-0.5 rounded hover:bg-amber-100 dark:hover:bg-amber-900/60"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : null}
+
+            <div className="relative min-h-[380px]">
+              {isDocVisuallyEmpty && !activeFigureDrag && !isAnalyzing ? (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none select-none absolute inset-x-0 top-1 z-10 max-w-xl text-[13.5px] leading-[1.7] text-slate-400 dark:text-slate-500"
+                >
+                  <p className="mb-2 text-[14px] font-medium text-slate-500 dark:text-slate-400">
+                    Start typing, or drop content here:
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1.5 marker:text-slate-400/75 dark:marker:text-slate-600">
+                    <li>
+                      Select text and <strong>right-click</strong> to set Main Titles, Subtitles, numbering (<code className="font-mono text-[12px]">1. a. الف.</code>), or bullets
+                    </li>
+                    <li>
+                      Drop <code className="font-mono text-[12px]">.txt</code>,{' '}
+                      <code className="font-mono text-[12px]">.md</code>,{' '}
+                      <code className="font-mono text-[12px]">.docx</code>, or{' '}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          textbookFileInputRef.current?.click();
+                        }}
+                        className="pointer-events-auto rounded font-semibold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                      >
+                        browse files
+                      </button>
+                    </li>
+                    <li>Paste or drop PDFs and page photos to scan every page</li>
+                    <li>Paste a URL to import an article, or press <code className="font-mono text-[12px]">Ctrl+A</code> to select &amp; copy all text</li>
+                  </ul>
+                </div>
+              ) : null}
+
+              {/* Single Always-Editable Document Root */}
+              <div
+                ref={flowRootRef}
+                role="textbox"
+                aria-label="Textbook document"
+                aria-multiline="true"
+                contentEditable={!isAnalyzing}
+                suppressContentEditableWarning
+                spellCheck
+                dir={documentDir}
+                onInput={handleCanvasInput}
+                onKeyDown={handleCanvasKeyDown}
+                onCopy={handleCanvasCopy}
+                onCut={handleCanvasCut}
+                onPaste={handleCanvasPaste}
+                onContextMenu={handleCanvasContextMenu}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                  const canvasEl = flowRootRef.current;
+                  if (canvasEl) {
+                    const synthEvent = {
+                      currentTarget: canvasEl,
+                    } as FormEvent<HTMLDivElement>;
+                    handleCanvasInput(synthEvent);
+                  }
+                }}
+                className="textbook-unified-canvas flow-root min-h-[380px] space-y-1.5 cursor-text"
+              >
+                {visualTree.map(renderVisualTreeNode)}
+
+                {activeFigureDrag &&
+                dragTargetNodeIndex !== null &&
+                dragTargetNodeIndex >= visibleNodes.length
                   ? renderExactDragPlaceholder()
                   : null}
 
-                {!activeFigureDrag &&
-                isAnalyzing &&
-                analyzeProgress !== null &&
-                analyzeProgress.anchorIndex >= visibleBlocks.length ? (
+                {!activeFigureDrag && isAnalyzing && analyzeProgress ? (
                   <WateryPredictionBlock progress={analyzeProgress} />
                 ) : null}
-
-              {/* Seamless Writing Canvas below blocks — commits into formatted paragraphs on blur */}
-              {activeFigureDrag && activeFigureDrag.hadTailText ? null : (
-                <div
-                  ref={tailDropZoneRef}
-                  onClick={(e) => {
-                    setSelectedFigureBlockId(null);
-                    if (e.target === e.currentTarget && tailEditableRef.current) {
-                      focusEditableAtPointOrEnd(tailEditableRef.current);
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    if (!draggingBlockId) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-                    setDragOverBlockId('__tail__');
-                  }}
-                  onDrop={(e) => {
-                    const srcId = e.dataTransfer?.getData(BLOCK_DRAG_MIME) || draggingBlockId;
-                    if (!srcId) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    endInternalBlockDrag();
-                    handleMoveBlockToTail(srcId);
-                  }}
-                  className={
-                    visibleBlocks.length > 0 || Boolean(activeFigureDrag)
-                      ? `clear-both relative rounded-lg px-2 -mx-2 pt-1 cursor-text transition-colors ${
-                          dragOverBlockId === '__tail__'
-                            ? 'ring-2 ring-sky-500/40 bg-sky-50/40 dark:bg-sky-950/20 pb-2'
-                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
-                        }`
-                      : 'clear-both relative cursor-text'
-                  }
-                >
-                  {visibleBlocks.length === 0 &&
-                  tailText.length === 0 &&
-                  !activeFigureDrag &&
-                  !isAnalyzing ? (
-                    <div
-                      className="pointer-events-none select-none absolute inset-x-0 top-0 z-10 max-w-xl text-[13.5px] leading-[1.68] text-slate-400 dark:text-slate-500"
-                    >
-                      <p className="mb-2 text-[14px] font-medium text-slate-500 dark:text-slate-400">
-                        Start typing, or drop content here:
-                      </p>
-                      <ul className="list-disc pl-5 space-y-1.5 marker:text-slate-400/75 dark:marker:text-slate-600">
-                        <li>
-                          Drop <code className="font-mono text-[12px] text-slate-500 dark:text-slate-400">.txt</code>,{' '}
-                          <code className="font-mono text-[12px] text-slate-500 dark:text-slate-400">.md</code>,{' '}
-                          <code className="font-mono text-[12px] text-slate-500 dark:text-slate-400">.docx</code>, or{' '}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              textbookFileInputRef.current?.click();
-                            }}
-                            className="pointer-events-auto rounded font-semibold text-sky-600 dark:text-sky-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 cursor-pointer"
-                          >
-                            browse files
-                          </button>
-                        </li>
-                        <li>Paste or drop PDFs and page photos to scan every page</li>
-                        <li>Paste a URL to import an article</li>
-                        <li>Drag figures or click paragraphs to edit</li>
-                      </ul>
-                    </div>
-                  ) : null}
-                  <SeamlessEditableText
-                    blockId={tailBlockId}
-                    value={tailText}
-                    ariaLabel="Textbook text"
-                    placeholder={
-                      visibleBlocks.length > 0 && !activeFigureDrag
-                        ? 'Continue writing…'
-                        : ''
-                    }
-                    className={
-                      visibleBlocks.length > 0
-                        ? 'min-h-[110px]'
-                        : 'min-h-[380px]'
-                    }
-                    onChange={handleTailTextChange}
-                    onBlur={(_nextVal, relatedTarget) => {
-                      const targetNode = relatedTarget as Node | null;
-                      if (targetNode && tailDropZoneRef.current?.contains(targetNode)) {
-                        return;
-                      }
-                      commitTailTextToBlocks();
-                    }}
-                    onPasteFiles={(files, offset) => {
-                      void processDroppedFiles(files, { blockId: tailBlockId, offset });
-                    }}
-                    onPasteUrls={(urls, offset) => {
-                      void processWebsiteUrls(urls, { blockId: tailBlockId, offset });
-                    }}
-                    registerRef={(el) => {
-                      tailEditableRef.current = el;
-                    }}
-                  />
-                </div>
-              )}
+              </div>
             </div>
+          </div>
         </div>
-      </div>
-
       </section>
 
-      {/* Solid lifted image card following the pointer (no ghost translucency) */}
+      {/* Right-Click Formatting & Unformatting Context Menu */}
+      {contextMenu ? (
+        <div
+          data-textbook-context-menu="true"
+          role="menu"
+          aria-label="Textbook formatting"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="textbook-context-menu fixed z-70 w-[236px] rounded-[12px] border border-slate-200 dark:border-slate-700 bg-white/98 dark:bg-slate-900/98 p-1.5 shadow-xl backdrop-blur-md text-[12.5px] text-slate-700 dark:text-slate-200 select-none"
+        >
+          <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Structure &amp; Headings
+          </div>
+          {(
+            [
+              { cmd: 'h1', label: 'Main Title', hint: 'H1', swatch: 'bg-blue-500' },
+              { cmd: 'h2', label: 'Subtitle', hint: 'H2', swatch: 'bg-purple-500' },
+              { cmd: 'h3', label: 'Section', hint: 'H3', swatch: 'bg-emerald-500' },
+              { cmd: 'h4', label: 'Sub-section', hint: 'H4', swatch: 'bg-amber-500' },
+            ] as const
+          ).map((item) => {
+            const active = contextMenu.activeStyle === item.cmd;
+            return (
+              <button
+                key={item.cmd}
+                type="button"
+                role="menuitem"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => handleRunContextFormat(item.cmd)}
+                className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                  active
+                    ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                    : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <span className={`w-2.5 h-2.5 rounded-[4px] ${item.swatch}`} />
+                  <span>{item.label}</span>
+                </span>
+                <span className="font-mono text-[10.5px] text-slate-400">{item.hint}</span>
+              </button>
+            );
+          })}
+
+          <div className="my-1 h-px bg-slate-200/80 dark:bg-slate-700/80" />
+          <div className="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Lists &amp; Hierarchy
+          </div>
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('num')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'num'
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <ListOrdered className="w-3.5 h-3.5 text-sky-500" />
+              <span>Numbered (1. 2. 3.)</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('alpha_en')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'alpha_en'
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <span className="w-3.5 text-center font-mono text-[11px] font-bold text-rose-500">
+                a.
+              </span>
+              <span>Letters (a. b. c.)</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('alpha_fa')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'alpha_fa'
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <span className="w-3.5 text-center text-[11px] font-bold text-rose-500">
+                ب
+              </span>
+              <span>Persian (الف. ب. ج.)</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('bullet')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'bullet'
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <List className="w-3.5 h-3.5 text-teal-500" />
+              <span>Bullet point</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('quote')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'quote'
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Quote className="w-3.5 h-3.5 text-slate-500" />
+              <span>Callout / Quote</span>
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1 px-1 py-1">
+            <button
+              type="button"
+              role="menuitem"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleRunContextFormat('indent')}
+              className="flex-1 flex items-center justify-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 py-1 text-[11.5px] hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <IndentIncrease className="w-3.5 h-3.5" />
+              <span>Sub-item</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleRunContextFormat('outdent')}
+              className="flex-1 flex items-center justify-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 py-1 text-[11.5px] hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <IndentDecrease className="w-3.5 h-3.5" />
+              <span>Up level</span>
+            </button>
+          </div>
+
+          <div className="my-1 h-px bg-slate-200/80 dark:bg-slate-700/80" />
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('normal')}
+            className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+              contextMenu.activeStyle === 'normal' && contextMenu.activeIndent === 0
+                ? 'bg-slate-100 dark:bg-slate-800 font-semibold text-slate-950 dark:text-white'
+                : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/70'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <AlignLeft className="w-3.5 h-3.5 text-slate-500" />
+              <span>Normal text (Clear)</span>
+            </span>
+          </button>
+
+          {contextMenu.hasTextSelection ? (
+            <button
+              type="button"
+              role="menuitem"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void handleCopyFromContextMenu()}
+              className="w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Copy className="w-3.5 h-3.5 text-slate-500" />
+                <span>Copy</span>
+              </span>
+              <span className="font-mono text-[10.5px] text-slate-400">Ctrl+C</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            role="menuitem"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => handleRunContextFormat('delete')}
+            className="w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* Floating Figure Card during Drag */}
       {activeFigureDrag ? (
         <div
           ref={dragFloatingCardRef}
@@ -4121,7 +4398,7 @@ export function TextbookTab({
             width: activeFigureDrag.startRect.width,
             transform: 'translate3d(0px, 0px, 0) scale(1.02)',
           }}
-          className="fixed z-60 pointer-events-none rounded-lg border-2 border-sky-500 bg-white dark:bg-slate-950 p-2.5 shadow-2xl ring-2 ring-sky-500/30 select-none"
+          className="fixed z-60 pointer-events-none rounded-[12px] border-2 border-sky-500 bg-white dark:bg-slate-950 p-2.5 shadow-2xl ring-2 ring-sky-500/30 select-none"
         >
           <div className="w-full overflow-hidden rounded-md bg-slate-50/50 dark:bg-slate-950">
             <img
@@ -4139,7 +4416,7 @@ export function TextbookTab({
         </div>
       ) : null}
 
-      {/* Lightbox for figures */}
+      {/* Lightbox */}
       {lightboxFigure ? (
         <div
           className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-6"

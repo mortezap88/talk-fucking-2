@@ -131,18 +131,61 @@ export function decodeHtmlTextEntities(input: string): string {
     });
 }
 
+const RTF_SKIP_DEST_STAR_RE =
+  /^\\\*\\(?:fonttbl|colortbl|stylesheet|info|pict|object|fldinst|themedata|colorschememapping|latentstyles|datastore)(?![a-z])/i;
+const RTF_SKIP_DEST_BARE_RE =
+  /^\\(?:fonttbl|colortbl|stylesheet|info|pict|object|header[lrf]?|footer[lrf]?)(?=[\s\\{};]|$)/i;
+
+function stripRtfDestinationGroups(rtf: string): string {
+  const len = rtf.length;
+  let out = '';
+  let copyFrom = 0;
+  let i = 0;
+
+  while (i < len) {
+    const ch = rtf.charCodeAt(i);
+    if (ch === 92 /* '\\' */) {
+      i += 2;
+      continue;
+    }
+    if (ch === 123 /* '{' */ && i + 1 < len && rtf.charCodeAt(i + 1) === 92 /* '\\' */) {
+      const slice = rtf.slice(i + 1, Math.min(len, i + 32));
+      if (RTF_SKIP_DEST_STAR_RE.test(slice) || RTF_SKIP_DEST_BARE_RE.test(slice)) {
+        if (i > copyFrom) {
+          out += rtf.slice(copyFrom, i);
+        }
+        let depth = 1;
+        i++;
+        while (i < len && depth > 0) {
+          const inner = rtf.charCodeAt(i);
+          if (inner === 92 /* '\\' */) {
+            i += 2;
+            continue;
+          }
+          if (inner === 123 /* '{' */) {
+            depth++;
+          } else if (inner === 125 /* '}' */) {
+            depth--;
+          }
+          i++;
+        }
+        copyFrom = i;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  if (copyFrom === 0) return rtf;
+  if (copyFrom < len) out += rtf.slice(copyFrom);
+  return out;
+}
+
 export function extractTextFromRtf(rtf: string): string {
   if (!rtf || !rtf.trim()) return '';
   let out = rtf.replace(/\r\n/g, '\n');
-  // Strip non-content destination groups
-  out = out.replace(
-    /\{\\\*\\(?:fonttbl|colortbl|stylesheet|info|pict|object|fldinst|themedata|colorschememapping|latentstyles|datastore)[\s\S]*?\}/gi,
-    ''
-  );
-  out = out.replace(
-    /\{\\(?:fonttbl|colortbl|stylesheet|info|pict|object|header[lrf]?|footer[lrf]?)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi,
-    ''
-  );
+  // Strip non-content destination groups in O(n) time without backtracking
+  out = stripRtfDestinationGroups(out);
   // Decode RTF Unicode escapes \uN?
   out = out.replace(/\\u(-?\d+)\??/g, (_m, rawNum) => {
     let code = Number(rawNum);
@@ -497,15 +540,46 @@ export async function readPlainTextDocument(file: File): Promise<string> {
 }
 
 /**
- * Splits very large package Markdown into manageable chunks at blank-line boundaries
- * so holistic format fixing never hits output token truncation on huge PDFs.
+ * Splits large package Markdown into manageable chunks at blank-line boundaries
+ * outside fenced blocks (` ``` ` or `$$`) so formatting passes stay fast,
+ * never slice mid-diagram/table, and never hit output token truncation.
  */
-export function chunkMarkdownForFormatFix(markdown: string, maxChars = 42000): string[] {
+export function chunkMarkdownForFormatFix(markdown: string, maxChars = 7500): string[] {
   const trimmed = (markdown || '').replace(/\r\n/g, '\n').trim();
   if (!trimmed) return [];
   if (trimmed.length <= maxChars) return [trimmed];
 
-  const blocks = trimmed.split(/\n{2,}/);
+  const lines = trimmed.split('\n');
+  const blocks: string[] = [];
+  let curLines: string[] = [];
+  let activeFence: 'backtick' | 'math' | null = null;
+
+  for (const line of lines) {
+    const t = line.trim();
+    if (activeFence === null && t === '') {
+      if (curLines.length > 0) {
+        blocks.push(curLines.join('\n'));
+        curLines = [];
+      }
+      continue;
+    }
+    curLines.push(line);
+    if (activeFence === 'backtick') {
+      if (/^```\s*$/.test(t)) activeFence = null;
+    } else if (activeFence === 'math') {
+      if (/^\$\$\s*$/.test(t)) activeFence = null;
+    } else {
+      if (/^```/.test(t)) {
+        activeFence = 'backtick';
+      } else if (/^\$\$\s*$/.test(t)) {
+        activeFence = 'math';
+      }
+    }
+  }
+  if (curLines.length > 0) {
+    blocks.push(curLines.join('\n'));
+  }
+
   const chunks: string[] = [];
   let current: string[] = [];
   let currentLen = 0;

@@ -131,7 +131,7 @@ test('extractTextFromRtf strips RTF control headers and decodes escaped text', (
   assert.equal(extractTextFromRtf(rtf), 'Hello\tWorld!\nSecond line—end');
 });
 
-test('chunkMarkdownForFormatFix splits large packages cleanly at paragraph boundaries', () => {
+test('chunkMarkdownForFormatFix splits large packages cleanly at paragraph boundaries without slicing fenced blocks', () => {
   const p1 = 'A'.repeat(60);
   const p2 = 'B'.repeat(60);
   const p3 = 'C'.repeat(60);
@@ -140,6 +140,11 @@ test('chunkMarkdownForFormatFix splits large packages cleanly at paragraph bound
   assert.equal(chunks.length, 2);
   assert.equal(chunks[0], `${p1}\n\n${p2}`);
   assert.equal(chunks[1], p3);
+
+  const diagram = '```diagram\n+---+\n\n| A |\n+---+\n```';
+  const withFence = `${p1}\n\n${diagram}\n\n${p3}`;
+  const fenceChunks = chunkMarkdownForFormatFix(withFence, 80);
+  assert.deepEqual(fenceChunks, [p1, diagram, p3]);
 });
 
 test('computePdfRenderScale keeps small PDFs crisp (~2x) and caps large pages to maxEdge', () => {

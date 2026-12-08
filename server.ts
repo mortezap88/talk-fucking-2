@@ -276,6 +276,8 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    req.setTimeout(0);
+    res.setTimeout(0);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -544,6 +546,8 @@ async function startServer(): Promise<void> {
       stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
     if (wantsStream) {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -555,8 +559,12 @@ async function startServer(): Promise<void> {
         }
       }, 3000);
 
+      const controller = new AbortController();
       res.on('close', () => {
         clearInterval(heartbeat);
+        if (!res.writableEnded) {
+          controller.abort();
+        }
       });
 
       try {
@@ -567,6 +575,17 @@ async function startServer(): Promise<void> {
           pageNumber: Number(pageNumber) || 1,
           documentContext: contextStr,
           batchGuidance: guidanceObj,
+          signal: controller.signal,
+          onDelta: (delta) => {
+            if (!res.writableEnded) {
+              writeSseEvent(res, 'delta', { text: delta });
+            }
+          },
+          onReset: () => {
+            if (!res.writableEnded) {
+              writeSseEvent(res, 'reset', {});
+            }
+          },
         });
         writeSseEvent(res, 'result', result);
       } catch (err) {
@@ -630,6 +649,8 @@ async function startServer(): Promise<void> {
       stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
     if (wantsStream) {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -710,6 +731,8 @@ async function startServer(): Promise<void> {
       stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
     if (wantsStream) {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -794,6 +817,8 @@ async function startServer(): Promise<void> {
       stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
     if (wantsStream) {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -868,6 +893,8 @@ async function startServer(): Promise<void> {
       stream === true || String(req.headers.accept || '').includes('text/event-stream');
 
     if (wantsStream) {
+      req.setTimeout(0);
+      res.setTimeout(0);
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -879,8 +906,12 @@ async function startServer(): Promise<void> {
         }
       }, 3000);
 
+      const controller = new AbortController();
       res.on('close', () => {
         clearInterval(heartbeat);
+        if (!res.writableEnded) {
+          controller.abort();
+        }
       });
 
       try {
@@ -888,6 +919,17 @@ async function startServer(): Promise<void> {
           model: geminiModel,
           markdown,
           precedingContext: contextStr,
+          signal: controller.signal,
+          onDelta: (delta) => {
+            if (!res.writableEnded) {
+              writeSseEvent(res, 'delta', { text: delta });
+            }
+          },
+          onReset: () => {
+            if (!res.writableEnded) {
+              writeSseEvent(res, 'reset', {});
+            }
+          },
         });
         writeSseEvent(res, 'result', result);
       } catch (err) {
@@ -1033,7 +1075,7 @@ async function startServer(): Promise<void> {
   attachLiveSttWebSocket(httpServer);
   httpServer.keepAliveTimeout = 65000;
   httpServer.headersTimeout = 66000;
-  httpServer.requestTimeout = 120000;
+  httpServer.requestTimeout = 0;
 }
 
 startServer().catch((err) => {

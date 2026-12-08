@@ -26,6 +26,12 @@ import {
   precleanWebpageMarkdown,
   type WebpageHtmlMetadata,
 } from '../src/utils/textbookLayout.ts';
+import {
+  JsonStringFieldStreamer,
+  MarkdownStreamFenceFilter,
+  recoverAnalyzedPageJson,
+  stripOuterMarkdownFence,
+} from '../src/utils/streamJsonField.ts';
 
 import { GeminiKeyPool } from './geminiKeyPool.ts';
 import { assertPublicHttpUrl, fetchPublicHttp } from './urlGuard.ts';
@@ -226,6 +232,81 @@ async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function* iterateStreamWithIdleTimeout<T>(
+  createStream: (attemptSignal: AbortSignal) => Promise<AsyncIterable<T>>,
+  idleTimeoutMs: number,
+  parentSignal?: AbortSignal
+): AsyncGenerator<T> {
+  if (parentSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const attemptController = new AbortController();
+  const onParentAbort = () => {
+    attemptController.abort(new DOMException('Aborted', 'AbortError'));
+  };
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+  let iterator: AsyncIterator<T> | null = null;
+  try {
+    const stream = await new Promise<AsyncIterable<T>>((resolve, reject) => {
+      const startTimer = setTimeout(() => {
+        attemptController.abort();
+        reject(
+          new Error(
+            `Gemini stream timed out waiting for first chunk (${Math.round(idleTimeoutMs / 1000)}s ETIMEDOUT).`
+          )
+        );
+      }, idleTimeoutMs);
+
+      const streamPromise = createStream(attemptController.signal);
+      streamPromise.catch(() => {});
+      streamPromise.then(
+        (iterable) => {
+          clearTimeout(startTimer);
+          resolve(iterable);
+        },
+        (err) => {
+          clearTimeout(startTimer);
+          reject(err);
+        }
+      );
+    });
+
+    iterator = stream[Symbol.asyncIterator]();
+    while (true) {
+      if (parentSignal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const nextPromise = iterator.next();
+      nextPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        idleTimer = setTimeout(() => {
+          attemptController.abort();
+          reject(
+            new Error(
+              `Gemini stream stalled mid-response (${Math.round(idleTimeoutMs / 1000)}s ETIMEDOUT).`
+            )
+          );
+        }, idleTimeoutMs);
+      });
+
+      let step: IteratorResult<T>;
+      try {
+        step = await Promise.race([nextPromise, timeoutPromise]);
+      } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+      }
+      if (step.done) break;
+      yield step.value;
+    }
+  } finally {
+    parentSignal?.removeEventListener('abort', onParentAbort);
+    void iterator?.return?.().catch(() => {});
+  }
+}
+
 export async function streamGeminiChat(params: {
   model?: GeminiModel;
   messages: ChatMessage[];
@@ -245,19 +326,22 @@ export async function streamGeminiChat(params: {
       let fullText = '';
       let latestUsage: TokenUsageSnapshot | undefined;
 
-      const streamResponse = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction: params.systemPrompt || undefined,
-          thinkingConfig: {
-            thinkingLevel: toGeminiThinkingLevel(params.thinkingLevel, model),
-          },
-          abortSignal: params.signal,
-        },
-      });
-
-      for await (const chunk of streamResponse) {
+      for await (const chunk of iterateStreamWithIdleTimeout(
+        (attemptSignal) =>
+          ai.models.generateContentStream({
+            model,
+            contents,
+            config: {
+              systemInstruction: params.systemPrompt || undefined,
+              thinkingConfig: {
+                thinkingLevel: toGeminiThinkingLevel(params.thinkingLevel, model),
+              },
+              abortSignal: attemptSignal,
+            },
+          }),
+        60000,
+        params.signal
+      )) {
         if (params.signal.aborted) break;
         const meta = chunk.usageMetadata;
         if (meta) {
@@ -833,6 +917,9 @@ export async function analyzeTextbookPageWithGemini(params: {
   pageNumber: number;
   documentContext?: string;
   batchGuidance?: TextbookBatchGuidance;
+  signal?: AbortSignal;
+  onDelta?: (delta: string) => void;
+  onReset?: () => void;
 }): Promise<AnalyzedTextbookPageResult> {
   const model = params.model || GEMINI_CHAT_MODEL;
   const validated = validateRasterPage(
@@ -868,18 +955,17 @@ export async function analyzeTextbookPageWithGemini(params: {
     .filter(Boolean)
     .join('\n\n');
 
+  let hasEmittedDelta = false;
+  let attemptEmitted = false;
+  const canResetStream = Boolean(params.onReset);
   const parsed = await geminiKeyPool.execute(
     async (apiKey) => {
+      if (attemptEmitted) {
+        params.onReset?.();
+      }
+      attemptEmitted = false;
       const ai = createGeminiClientForKey(apiKey);
-      const response = await ai.models.generateContent({
-        model,
-        contents: {
-          parts: [
-            { inlineData: { mimeType: validated.mimeType, data: validated.base64 } },
-            { text: promptText },
-          ],
-        },
-        config: {
+      const baseConfig = {
           systemInstruction: `You are a precision document & webpage reader-mode OCR extractor. First classify whether the image is a website screenshot ("webpage") or a book/study document ("book_page"), then extract ONLY the primary readable content verbatim into sleek Markdown—WITHOUT transcribing text inside photos/diagrams, WITHOUT changing a single word, and placing [[IMAGE_BOX: subtitle]] placeholders only for genuine main-content figures.
 
 STEP 1 — CLASSIFY "sourceType" BEFORE WRITING MARKDOWN:
@@ -925,11 +1011,11 @@ SHARED RULES FOR BOTH MODES:
      - Use \`**bold**\` and \`*italic*\` ONLY where the printed text itself is bold/italicized (e.g., key bolded terms like \`**بنداره مویرگی**\`, \`**دریچه دولختی**\`, or bold lead-ins like \`**فشار خون:**\`), keeping asterisks cleanly paired in bidirectional RTL/LTR text and never mid-word.
    - Lists, Sub-text, الف/ب Sub-numbering & Tables: Structure multi-level hierarchy cleanly using standard Markdown lists (\`-\` or \`1.\`) with 4-space indentation (\`    \`) for ALL child sub-bullets, child sub-letters, bridging colon lead-ins, AND explanatory paragraphs underneath a parent numbered item (including the final numbered item!). NEVER break inline comma enumerations inside prose into bullets—only format actual printed list items as lists. Use Persian letter numbering (\`الف.\`, \`ب.\`, \`ج.\`) ONLY as indented sub-items inside a numbered item when elements are counted starting from \`الف.\` inside that exact number — NEVER emit orphan \`ب.\`, \`ج.\`, etc. when there is no \`الف.\` right above it in the same list! Output valid GFM Markdown tables (\`| Col1 | Col2 |\n| :--- | :--- |\n| Val1 | Val2 |\` on consecutive single lines with concise \`| :--- |\` separators—NEVER insert blank lines between table rows) ONLY when part of the main prose/article—never from diagram labels or website nav/share buttons.
    - Consistent Framed Boxes & Callout Cards (wrap existing printed boxes/sidebars/quotes cleanly WITHOUT inventing extra prose; NEVER split a box/tip/goal header from any of its paragraphs into half-in/half-out sections — ALWAYS keep ALL paragraphs belonging to a goal or box inside ONE single \`>\` box by starting every line, including empty divider lines, with \`>\`; choose the matching tag so each box type looks visually distinct):
-     - Start EVERY textbook activity, experiment, enrichment, tip, or terminology card with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split a box label like \`بیشتر بدانید\` or \`نکته طلایی تعمیرکار:\` from its explanatory paragraph below it into two separate \`>\` cards! Correct single-box form:
+     - Start EVERY textbook activity, experiment, enrichment, tip, or terminology card with ONE unified \`> ### <label> — <title>\` header line (or \`> ### <label>\` if untitled) — NEVER use \`##\` inside \`>\`, and NEVER split a label like \`بیشتر بدانید\` or \`نکته طلایی تعمیرکار:\` from its explanatory paragraph below it into two separate \`>\` cards! Correct single-box form:
        > [!TIP] نکته طلایی تعمیرکار
        >
        > تمام تراشه‌ها و قطعات هوشمند موبایل...
-     - \`> [!GOAL]\` for chapter/lesson goal & learning objective callouts (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Learning Objectives\`). Keep ALL sentences and ALL paragraphs of \`هدف این فصل\` inside that ONE \`> [!GOAL]\` box—never leave the second paragraph outside the box!
+     - \`> [!GOAL]\` for chapter/lesson goal & learning objective callouts (\`هدف این فصل\`, \`اهداف یادگیری\`, \`Learning Objectives\`). Keep ALL sentences and ALL paragraphs of \`هدف این فصل\` inside ONE \`> [!GOAL]\` box—never leave the second paragraph outside the box!
      - \`> [!FORMULA]\` for key laws, equations, and formula highlights (\`$$...$$\`, \`فرمول\`, \`قانون اہم\`).
      - \`> [!SUMMARY]\` for summary / takeaway boxes (\`جمع‌بندی\`, \`خلاصه فصل\`, \`Key Takeaway\`).
      - \`> [!VOCAB]\` for terminology/word-origin boxes (even if no explicit heading was printed, e.g. \`تاجی (Coronary / کرونر)\` word breakdowns). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`) — NEVER write \`ترمینولوژی\` and NEVER write English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`). NEVER duplicate both labels.
@@ -968,17 +1054,76 @@ SHARED RULES FOR BOTH MODES:
             },
             required: ['sourceType', 'markdown'],
           },
-        },
-      });
+      };
 
-      const rawText = (response.text ?? '{}').trim();
-      const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-      const jsonCandidate = fenced?.[1] ? fenced[1].trim() : rawText;
-      return JSON.parse(jsonCandidate) as Record<string, unknown>;
+      let rawText = '';
+      let decodedStreamedMarkdown = '';
+      if (params.onDelta) {
+        const fieldStreamer = new JsonStringFieldStreamer('markdown');
+        for await (const chunk of iterateStreamWithIdleTimeout(
+          (attemptSignal) =>
+            ai.models.generateContentStream({
+              model,
+              contents: {
+                parts: [
+                  { inlineData: { mimeType: validated.mimeType, data: validated.base64 } },
+                  { text: promptText },
+                ],
+              },
+              config: {
+                ...baseConfig,
+                abortSignal: attemptSignal,
+              },
+            }),
+          45000,
+          params.signal
+        )) {
+          if (params.signal?.aborted) break;
+          const piece = chunk.text;
+          if (typeof piece === 'string' && piece.length > 0) {
+            rawText += piece;
+            const decoded = fieldStreamer.push(piece);
+            if (decoded) {
+              decodedStreamedMarkdown += decoded;
+              hasEmittedDelta = true;
+              attemptEmitted = true;
+              params.onDelta(decoded);
+            }
+          }
+        }
+        const tail = fieldStreamer.flush();
+        if (tail) {
+          decodedStreamedMarkdown += tail;
+          hasEmittedDelta = true;
+          attemptEmitted = true;
+          params.onDelta(tail);
+        }
+      } else {
+        const response = await ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              { inlineData: { mimeType: validated.mimeType, data: validated.base64 } },
+              { text: promptText },
+            ],
+          },
+          config: {
+            ...baseConfig,
+            ...(params.signal ? { abortSignal: params.signal } : {}),
+          },
+        });
+        rawText = response.text ?? '{}';
+      }
+
+      return recoverAnalyzedPageJson(rawText, decodedStreamedMarkdown);
     },
     {
+      signal: params.signal,
+      shouldFailoverError: () => canResetStream || !hasEmittedDelta,
       sweepRetryDelaysMs: [800, 1800],
-      isSweepRetryableError: (err) => isTransientError(err) || err instanceof SyntaxError,
+      isSweepRetryableError: (err) =>
+        (canResetStream || !hasEmittedDelta) &&
+        (isTransientError(err) || err instanceof SyntaxError),
       waitFn: waitWithAbort,
     }
   );
@@ -1736,6 +1881,9 @@ export async function fixTextbookPackageFormatWithGemini(params: {
   model?: GeminiModel;
   markdown: string;
   precedingContext?: string;
+  signal?: AbortSignal;
+  onDelta?: (delta: string) => void;
+  onReset?: () => void;
 }): Promise<{ markdown: string }> {
   const rawMarkdown = (params.markdown || '').replace(/\r\n/g, '\n').trim();
   if (!rawMarkdown) {
@@ -1753,19 +1901,12 @@ export async function fixTextbookPackageFormatWithGemini(params: {
     contextHint
       ? `PRECEDING DOCUMENT CONTEXT (maintain consistent heading depth & language with this):\n"""\n${contextHint}\n"""`
       : '',
-    `ENTIRE SCANNED PACKAGE MARKDOWN TO FORMAT-FIX HOLISTICALLY (keep every word verbatim and every [[TB_FIG_N]] token unchanged):\n"""\n${rawMarkdown}\n"""`,
+    `ENTIRE SCANNED PACKAGE MARKDOWN TO FORMAT-FIX HOLISTICALLY (keep every word verbatim and every [[TB_FIG_N]] token unchanged — return ONLY the formatted Markdown directly, with NO JSON wrapper and NO \`\`\`markdown fences):\n"""\n${rawMarkdown}\n"""`,
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const parsedMarkdown = await geminiKeyPool.execute(
-    async (apiKey) => {
-      const ai = createGeminiClientForKey(apiKey);
-      const response = await ai.models.generateContent({
-        model,
-        contents: promptText,
-        config: {
-          systemInstruction: `You are performing the final holistic formatting pass on a complete study package (uploaded Word .docx / text document, scanned textbook pages, PDF, or article batch).
+  const systemInstruction = `You are performing the final holistic formatting pass on a complete study package (uploaded Word .docx / text document, scanned textbook pages, PDF, or article batch).
 Your ONLY job is to unify structure, hierarchy, diagrams, math, callout boxes, and textbook formatting across the entire package WITHOUT altering, paraphrasing, translating, summarizing, or dropping ANY printed/written word.
 
 STRICT INVARIANTS:
@@ -1784,7 +1925,7 @@ STRICT INVARIANTS:
 4. CROSS-PAGE CONTINUITY, SENTENCE INTEGRITY, DIAGRAMS, MATH & CLEAN TABLES:
    - Carefully inspect transitions across sections/pages! Merge all steps, figures (\`> [[TB_FIG_N]]\`), questions, and paragraphs belonging to a continued \`هدف این فصل\` / \`آزمایش\` / \`فعالیت\` / callout box seamlessly into ONE single unified \`>\` card (prefixing every line inside the card, including empty divider lines, with \`>\`).
    - ALWAYS keep every sentence and every parenthetical \`(...)\` intact on one line—NEVER split a sentence mid-clause or mid-parenthesis across lines, while keeping distinct paragraphs separated by blank lines (\n\n).
-   - TABLES / CHARTS (CRITICAL): Output every Markdown table cleanly as ONE contiguous GFM table (header row, concise \`| :--- | :--- |\` separator row, and ALL data rows on consecutive single newlines \`\n\`—NEVER put blank lines \`\n\n\` between table rows!). Keep every table cell 100% verbatim on its row.
+   - TABLES / CHARTS (CRITICAL): Output every Markdown table cleanly as ONE contiguous GFM table (header row, concise \`| :--- | :--- |\` separator row, and ALL data rows on consecutive single newlines \`\n\`—NEVER put blank lines \`\n\n\` between table rows!). Keep every table cell 100% verbatim on its row. Format standalone comparison/chart titles introducing a table after a list as \`###\` headings (e.g., \`### مقایسه ...\`, NOT \`-\` bullets), or if a table genuinely belongs inside a list item, indent every row of the table with 4 spaces (\`    | ... |\`) beneath that item so hierarchy rails clearly show its parent.
    - DIAGRAMS & FLOWCHARTS: Never collapse or alter ASCII/Unicode box-drawing diagrams (\`┌─┐│└─┘\`, \`+---+\`, \`|...|\`), circuit sketches, or hierarchy trees (\`├──\`, \`└──\`). Wrap multi-line ASCII/Unicode diagrams cleanly inside fenced \`\`\`diagram ... \`\`\` blocks with exact alignment intact. Keep arrow flowchains (\`A -> B -> C\`) intact.
    - MATH & ESCAPES: Wrap unambiguous mathematical equations or formulas (like \`I = \\frac{V}{R}\` or \`P = V \\times I\`) cleanly in inline \`$...$\` or display \`$$...$$\`. Clean stray backslash-escaped punctuation like \`\\!\` to \`!\`.
    - Remove any stray lone page-number lines (e.g. standalone \`۴۸\` or \`Page 48\`).
@@ -1808,34 +1949,77 @@ STRICT INVARIANTS:
    - Use \`> ### <label> — <title>\` for labeled sections/activities — NEVER use \`##\` inside \`>\`, and NEVER split a label from its topic title.
    - TERMINOLOGY / WORD-ORIGIN BOXES: Detect terminology boxes even if no heading was printed (e.g., \`تاجی (Coronary / کرونر)\` word breakdowns). For Persian/RTL content, ALWAYS format its header as \`> ### واژه‌شناسی — <term>\` (or \`> ### واژه‌شناسی\`)—NEVER write \`ترمینولوژی\` or English \`Terminology\` on Persian boxes. For English/LTR content, use \`> ### Terminology — <term>\` (or \`> ### Terminology\`).
    - Always prefix blank lines inside multi-paragraph boxes with \`>\`.
-   - ZERO AUTOMATIC WORD HIGHLIGHTS: Never emit \`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`; strip any leftover inline highlight delimiters while preserving real \`**bold**\`, \`*italic*\`, math \`$...$\`, and \`C++\`.`,
-          ...(model === 'gemini-3.5-flash-lite'
-            ? { maxOutputTokens: 65536 }
-            : { maxOutputTokens: 65536, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              markdown: {
-                type: Type.STRING,
-                description:
-                  'The complete, cleanly formatted Markdown of the entire package with 100% verbatim wording and every [[TB_FIG_N]] marker preserved on its own line.',
-              },
-            },
-            required: ['markdown'],
-          },
-        },
-      });
+   - ZERO AUTOMATIC WORD HIGHLIGHTS: Never emit \`==...==\`, \`@@...@@\`, \`++...++\`, \`!!...!!\`, \`^^...^^\`, or \`%%...%%\`; strip any leftover inline highlight delimiters while preserving real \`**bold**\`, \`*italic*\`, math \`$...$\`, and \`C++\`.
+6. OUTPUT FORMAT: Output ONLY the final formatted Markdown document directly. Do NOT wrap in JSON, do NOT wrap the response in outer \`\`\`markdown fences, and do NOT add any commentary, notes, or preamble.`;
 
-      const rawText = (response.text ?? '{}').trim();
-      const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
-      const jsonCandidate = fenced?.[1] ? fenced[1].trim() : rawText;
-      const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
-      return typeof parsed.markdown === 'string' ? parsed.markdown.trim() : '';
+  let hasEmittedDelta = false;
+  let attemptEmitted = false;
+  const canResetStream = Boolean(params.onReset);
+  const parsedMarkdown = await geminiKeyPool.execute(
+    async (apiKey) => {
+      if (attemptEmitted) {
+        params.onReset?.();
+      }
+      attemptEmitted = false;
+
+      const ai = createGeminiClientForKey(apiKey);
+      const fenceFilter = new MarkdownStreamFenceFilter();
+      let assembled = '';
+
+      for await (const chunk of iterateStreamWithIdleTimeout(
+        (attemptSignal) =>
+          ai.models.generateContentStream({
+            model,
+            contents: promptText,
+            config: {
+              systemInstruction,
+              ...(model === 'gemini-3.5-flash-lite'
+                ? { maxOutputTokens: 65536 }
+                : { maxOutputTokens: 65536, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+              abortSignal: attemptSignal,
+            },
+          }),
+        45000,
+        params.signal
+      )) {
+        if (params.signal?.aborted) break;
+        const piece = chunk.text;
+        if (typeof piece === 'string' && piece.length > 0) {
+          const clean = fenceFilter.push(piece);
+          if (clean) {
+            assembled += clean;
+            if (params.onDelta) {
+              hasEmittedDelta = true;
+              attemptEmitted = true;
+              params.onDelta(clean);
+            }
+          }
+        }
+      }
+
+      const tail = fenceFilter.flush();
+      if (tail) {
+        assembled += tail;
+        if (params.onDelta) {
+          hasEmittedDelta = true;
+          attemptEmitted = true;
+          params.onDelta(tail);
+        }
+      }
+
+      const cleaned = stripOuterMarkdownFence(assembled);
+      if (!cleaned) {
+        throw new Error('Format pass returned empty Markdown.');
+      }
+      return cleaned;
     },
     {
+      signal: params.signal,
+      shouldFailoverError: () => canResetStream || !hasEmittedDelta,
       sweepRetryDelaysMs: [700, 1500],
-      isSweepRetryableError: (err) => isTransientError(err) || err instanceof SyntaxError,
+      isSweepRetryableError: (err) =>
+        (canResetStream || !hasEmittedDelta) &&
+        (isTransientError(err) || /empty Markdown/i.test((err as Error)?.message || '')),
       waitFn: waitWithAbort,
     }
   );

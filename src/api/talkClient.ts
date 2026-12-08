@@ -317,7 +317,11 @@ export const talkApi = {
     };
 
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readSseChunkWithTimeout(
+        reader,
+        75000,
+        'Chat stream stalled without server activity. Please retry.'
+      );
       if (done) break;
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
@@ -424,20 +428,27 @@ export const talkApi = {
     });
   },
 
-  async analyzeTextbookPage(payload: {
-    imageDataUrl: string;
-    mimeType: string;
-    pageNumber: number;
-    documentContext?: string;
-    model?: GeminiModel;
-    batchGuidance?: {
-      primaryLanguage?: string;
-      chapterContext?: string;
-      expectedPageKind?: 'text_only' | 'visual_only' | 'mixed';
-      expectedSourceType?: 'book_page' | 'webpage';
-      expectedFigureCaptions?: string[];
-    };
-  }): Promise<{
+  async analyzeTextbookPage(
+    payload: {
+      imageDataUrl: string;
+      mimeType: string;
+      pageNumber: number;
+      documentContext?: string;
+      model?: GeminiModel;
+      batchGuidance?: {
+        primaryLanguage?: string;
+        chapterContext?: string;
+        expectedPageKind?: 'text_only' | 'visual_only' | 'mixed';
+        expectedSourceType?: 'book_page' | 'webpage';
+        expectedFigureCaptions?: string[];
+      };
+    },
+    options?: {
+      onDelta?: (delta: string) => void;
+      onReset?: () => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<{
     pageKind: 'text_only' | 'visual_only' | 'mixed';
     sourceType?: 'book_page' | 'webpage';
     blocks: Array<{
@@ -451,7 +462,7 @@ export const talkApi = {
       widthPct?: number;
     }>;
   }> {
-    return postSseResultRequest('/api/ai/analyze-textbook-page', payload);
+    return postSseResultRequest('/api/ai/analyze-textbook-page', payload, options);
   },
 
   async planTextbookBatch(payload: {
@@ -524,18 +535,54 @@ export const talkApi = {
     return postSseResultRequest('/api/ai/scrape-textbook-urls', payload);
   },
 
-  async fixTextbookFormat(payload: {
-    markdown: string;
-    precedingContext?: string;
-    model?: GeminiModel;
-  }): Promise<{
+  async fixTextbookFormat(
+    payload: {
+      markdown: string;
+      precedingContext?: string;
+      model?: GeminiModel;
+    },
+    options?: {
+      onDelta?: (delta: string) => void;
+      onReset?: () => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<{
     markdown: string;
   }> {
-    return postSseResultRequest('/api/ai/fix-textbook-format', payload);
+    return postSseResultRequest('/api/ai/fix-textbook-format', payload, options);
   },
 };
 
-async function postSseResultRequest<T>(url: string, payload: Record<string, unknown>): Promise<T> {
+async function readSseChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const readPromise = reader.read();
+  readPromise.catch(() => {});
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      void reader.cancel().catch(() => {});
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([readPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function postSseResultRequest<T>(
+  url: string,
+  payload: Record<string, unknown>,
+  options?: {
+    onDelta?: (delta: string) => void;
+    onReset?: () => void;
+    signal?: AbortSignal;
+  }
+): Promise<T> {
   const explicit =
     typeof payload.model === 'string' ? (payload.model as GeminiModel) : undefined;
   const geminiModel = await resolveActiveGeminiModel(explicit);
@@ -546,6 +593,7 @@ async function postSseResultRequest<T>(url: string, payload: Record<string, unkn
       Accept: 'text/event-stream',
     },
     body: JSON.stringify({ ...payload, model: geminiModel, stream: true }),
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -590,10 +638,18 @@ async function postSseResultRequest<T>(url: string, payload: Record<string, unkn
         dataLine += line.slice(5).trim();
       }
     }
+    if (eventName === 'reset') {
+      options?.onReset?.();
+      return;
+    }
     if (!dataLine) return;
     try {
       const parsed = JSON.parse(dataLine) as Record<string, unknown>;
-      if (eventName === 'result') {
+      if (eventName === 'delta') {
+        if (typeof parsed?.text === 'string' && parsed.text.length > 0) {
+          options?.onDelta?.(parsed.text);
+        }
+      } else if (eventName === 'result') {
         finalResult = parsed as unknown as T;
       } else if (eventName === 'error') {
         streamError =
@@ -607,7 +663,11 @@ async function postSseResultRequest<T>(url: string, payload: Record<string, unkn
   };
 
   while (true) {
-    const { done, value } = await reader.read();
+    const { done, value } = await readSseChunkWithTimeout(
+      reader,
+      60000,
+      'Connection stalled during analysis. Please try again.'
+    );
     if (done) break;
     buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
     const frames = buffer.split('\n\n');

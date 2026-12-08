@@ -25,6 +25,45 @@ function isDiagramContinuationLine(line: string, prevLineHasAsciiBox: boolean): 
   return false;
 }
 
+export function canStartUnfencedDiagramLine(
+  first: string,
+  nextLine?: string
+): boolean {
+  const trimmed = first.trim();
+  if (!trimmed || LONE_HORIZONTAL_RULE_RE.test(trimmed)) return false;
+
+  if (
+    first.includes('|') &&
+    nextLine !== undefined &&
+    /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?$/.test(nextLine.trim())
+  ) {
+    return false;
+  }
+
+  if (isBoxDrawingLine(first)) return true;
+
+  if (
+    !first.includes('|') &&
+    SCHEMATIC_CONNECTOR_LINE_RE.test(first) &&
+    nextLine !== undefined &&
+    (isBoxDrawingLine(nextLine) ||
+      VERTICAL_CONNECTOR_LINE_RE.test(nextLine) ||
+      SCHEMATIC_CONNECTOR_LINE_RE.test(nextLine))
+  ) {
+    return true;
+  }
+
+  if (
+    ASCII_PIPE_ROW_RE.test(first) &&
+    nextLine !== undefined &&
+    (ASCII_BOX_BORDER_RE.test(nextLine) || BOX_DRAWING_CHAR_RE.test(nextLine))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Checks whether lines starting at `startIndex` form an unfenced ASCII/Unicode diagram,
  * box schematic, circuit sketch, or directory/hierarchy tree (excluding Markdown tables).

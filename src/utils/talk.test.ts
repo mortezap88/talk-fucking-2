@@ -46,6 +46,12 @@ import {
   parseStandaloneFlowchainDiagram,
 } from './diagramLayout';
 import {
+  JsonStringFieldStreamer,
+  MarkdownStreamFenceFilter,
+  recoverAnalyzedPageJson,
+  stripOuterMarkdownFence,
+} from './streamJsonField';
+import {
   analyzeActiveWindow,
   assembleContextPrompt,
   commitStage2Package,
@@ -80,8 +86,10 @@ import {
   computeComposerLayout,
   dedupeById,
   normalizeThinkingLevelForModel,
+  splitPlainTextWithBareLatex,
   supportsXhighThinking,
 } from './formatters';
+import { extractTextFromRtf } from './docExtractor';
 import {
   mergeContinuousTextbookBlocks,
   normalizeBoxToPixels,
@@ -3672,5 +3680,196 @@ test('mid-parenthesis unwrapping, parenthetical non-heading guard, unified [!GOA
   assert.equal(outerOrphan?.indent, 0);
 });
 
+test('tables introduced by bullets/items nest strictly inside their introducing parent rail even across blank lines', () => {
+  let seq = 0;
+  const makeId = () => `tbl_t_${++seq}`;
 
+  // Case A: Pre-indented yellow sub-bullet under numbered step [4] with a blank line gap before sub-bullet and table
+  const nestedChartMd = [
+    '## بخش اول',
+    '3. الگوی قبلی',
+    '    توضیح کوتاه.',
+    '4. الگوی دوطرفه یا فریم یکپارچه: برای تعویض نمایشگر باید کل گوشی را تخلیه کنید تا به پشت صفحه برسید.',
+    '',
+    '    - مقایسه نظم مهندسی و ساختار داخلی دو اکوسیستم',
+    '',
+    '| معیار مقایسه | اپل | اندروید |',
+    '| :--- | :--- | :--- |',
+    '| نظم داخلی | فوق‌العاده منظم | متنوع |',
+  ].join('\n');
 
+  const nestedNodes = blocksToDocNodes(
+    [{ id: 'b_tbl_a', type: 'text', pageNumber: 0, content: nestedChartMd }],
+    makeId
+  );
+  const nestedTree = buildDocVisualTree(nestedNodes);
+  assert.equal(nestedTree.length, 1);
+  const h2Group = nestedTree[0];
+  assert.equal(h2Group.kind, 'group');
+  if (h2Group.kind === 'group') {
+    const step4Group = h2Group.children.find(
+      (c) => c.kind === 'group' && c.parent.style === 'num' && c.parent.marker === '4.'
+    );
+    assert.ok(step4Group && step4Group.kind === 'group', 'Step 4 must draw its blue rail across blank line');
+    if (step4Group && step4Group.kind === 'group') {
+      const bulletGroup = step4Group.children.find(
+        (c) => c.kind === 'group' && c.parent.style === 'bullet'
+      );
+      assert.ok(
+        bulletGroup && bulletGroup.kind === 'group',
+        'Yellow bullet must draw its rail enclosing the comparison table'
+      );
+      if (bulletGroup && bulletGroup.kind === 'group') {
+        assert.ok(
+          bulletGroup.children.some((c) => c.kind === 'table'),
+          'Table must be nested directly inside the yellow bullet rail'
+        );
+      }
+    }
+  }
+
+  // Case B: Unindented table-intro bullet after a period-ended step 4 stays sibling under ## and encloses its table
+  const siblingChartMd = [
+    '## بخش اول',
+    '3. الگوی قبلی',
+    '4. الگوی دوطرفه یا فریم یکپارچه: تا به پشت صفحه برسید.',
+    '- مقایسه نظم مهندسی و ساختار داخلی دو اکوسیستم',
+    '| معیار مقایسه | اپل | اندروید |',
+    '| :--- | :--- | :--- |',
+    '| ساختار پیچ‌ها | چند نوع | یک نوع |',
+  ].join('\n');
+
+  const siblingNodes = blocksToDocNodes(
+    [{ id: 'b_tbl_b', type: 'text', pageNumber: 0, content: siblingChartMd }],
+    makeId
+  );
+  const siblingTree = buildDocVisualTree(siblingNodes);
+  const rootH2 = siblingTree[0];
+  assert.equal(rootH2.kind, 'group');
+  if (rootH2.kind === 'group') {
+    const step4LeafOrGroup = rootH2.children.find(
+      (c) =>
+        (c.kind === 'leaf' && c.node.kind === 'line' && c.node.marker === '4.') ||
+        (c.kind === 'group' && c.parent.marker === '4.')
+    );
+    assert.ok(step4LeafOrGroup, 'Step 4 should exist under ##');
+    const bulletRail = rootH2.children.find(
+      (c) => c.kind === 'group' && c.parent.style === 'bullet' && c.parent.indent === 0
+    );
+    assert.ok(
+      bulletRail && bulletRail.kind === 'group',
+      'Table-intro bullet should stay at root indent 0 inside ## and enclose the table'
+    );
+    if (bulletRail && bulletRail.kind === 'group') {
+      assert.ok(bulletRail.children.some((c) => c.kind === 'table'));
+    }
+  }
+});
+
+test('JsonStringFieldStreamer extracts live decoded markdown deltas across arbitrary chunk splits and escapes', () => {
+  const fullPayload = [
+    '```json\n',
+    '{"sourceType":"book_page","markdown":"# \\u0641\\u0635\\u0644 \\u06f1\\n\\nمتن با \\"گیومه\\" و بک‌اسلش \\\\ و ایموجی \\uD83D\\uDE80","extra":"markdown"}',
+    '\n```',
+  ].join('');
+
+  const streamer = new JsonStringFieldStreamer('markdown');
+  let assembled = '';
+  // Feed 1–3 chars at a time to deliberately split \n, \", \\u0641, and surrogate pairs across chunks
+  for (let idx = 0; idx < fullPayload.length; ) {
+    const step = (idx % 3) + 1;
+    const chunk = fullPayload.slice(idx, idx + step);
+    assembled += streamer.push(chunk);
+    idx += step;
+  }
+  assembled += streamer.flush();
+
+  assert.equal(assembled, '# فصل ۱\n\nمتن با "گیومه" و بک‌اسلش \\ و ایموجی 🚀');
+});
+
+test('MarkdownStreamFenceFilter and recoverAnalyzedPageJson handle raw streams and truncated JSON envelopes resiliently', () => {
+  assert.equal(
+    stripOuterMarkdownFence('```markdown\n# فصل ۲\n\n```diagram\nA -> B\n```\n```'),
+    '# فصل ۲\n\n```diagram\nA -> B\n```'
+  );
+
+  // Raw stream without outer fences emits immediately with zero buffering delay
+  const plainFilter = new MarkdownStreamFenceFilter();
+  let plainOut = '';
+  for (const ch of ['# فصل ۱\n\n', 'متن اصلی درس', '\n- نکته']) {
+    plainOut += plainFilter.push(ch);
+  }
+  plainOut += plainFilter.flush();
+  assert.equal(plainOut, '# فصل ۱\n\nمتن اصلی درس\n- نکته');
+
+  // Stream accidentally wrapped in ```markdown strips outer opening and closing fences cleanly
+  const fencedFilter = new MarkdownStreamFenceFilter();
+  let fencedOut = '';
+  const wrapped = '```markdown\n# عنوان\n\nپاراگراف اول\n```';
+  for (let i = 0; i < wrapped.length; i += 3) {
+    fencedOut += fencedFilter.push(wrapped.slice(i, i + 3));
+  }
+  fencedOut += fencedFilter.flush();
+  assert.equal(fencedOut, '# عنوان\n\nپاراگراف اول');
+
+  // Truncated JSON tail recovers decoded markdown cleanly instead of throwing SyntaxError
+  const truncatedJson =
+    '{"sourceType":"book_page","markdown":"# فصل سوم\\n\\nمتن کامل تا نزدیک انتهای صفحه و ادامه جمله';
+  const recovered = recoverAnalyzedPageJson(truncatedJson);
+  assert.equal(recovered.sourceType, 'book_page');
+  assert.equal(recovered.markdown, '# فصل سوم\n\nمتن کامل تا نزدیک انتهای صفحه و ادامه جمله');
+});
+
+test('splitPlainTextWithBareLatex handles bare equations accurately and resists backtracking attacks', () => {
+  const spans = splitPlainTextWithBareLatex('Power (P = I^2 \\times R), fraction \\frac{V}{R}!');
+  assert.deepEqual(spans, [
+    { kind: 'text', value: 'Power (' },
+    { kind: 'math', value: 'P = I^2 \\times R' },
+    { kind: 'text', value: '), fraction ' },
+    { kind: 'math', value: '\\frac{V}{R}' },
+    { kind: 'text', value: '!' },
+  ]);
+
+  const unescaped = splitPlainTextWithBareLatex('Note \\! item \\* end');
+  assert.deepEqual(unescaped, [{ kind: 'text', value: 'Note ! item * end' }]);
+
+  const adversarial = 'a = ' + 'a b c '.repeat(1500) + ' \\bad';
+  const t0 = performance.now();
+  const advOut = splitPlainTextWithBareLatex(adversarial);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 25, `Expected O(n) latency (< 25ms), got ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(advOut.length, 1);
+  assert.equal(advOut[0].kind, 'text');
+});
+
+test('extractTextFromRtf strips nested/unclosed destination groups in linear time without ReDoS', () => {
+  const clean = extractTextFromRtf(
+    '{\\rtf1{\\fonttbl{\\f0 Arial;}}{\\*\\datastore ignored\\b data}Hello\\par World\\bullet Item}'
+  );
+  assert.equal(clean, 'Hello\nWorld• Item');
+
+  const nestedAdversarial =
+    '{\\fonttbl' + '{a}'.repeat(1500) + 'unclosed tail';
+  const t0 = performance.now();
+  const res = extractTextFromRtf(nestedAdversarial);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 25, `Expected O(n) RTF parse (< 25ms), got ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(res, '');
+});
+
+test('buildDocVisualTree scales linearly across 3000+ normal textbook prose lines', () => {
+  const lines = ['# فصل ۱ — الکتریسیته'];
+  for (let i = 0; i < 3000; i++) {
+    lines.push(`پاراگراف توضیحی شماره ${i} درباره مدارهای الکتریکی و جریان مستقیم در قطعات الکترونیکی.`);
+  }
+  let seq = 0;
+  const nodes = blocksToDocNodes(
+    [{ id: 'perf_b', type: 'text', pageNumber: 1, content: lines.join('\n') }],
+    () => `perf_n_${++seq}`
+  );
+  const t0 = performance.now();
+  const tree = buildDocVisualTree(nodes);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 80, `Expected linear visual tree build (< 80ms), got ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(tree.length, 1);
+});

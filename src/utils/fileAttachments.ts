@@ -117,10 +117,9 @@ async function scanPdfPagesToMarkdown(
 
   const rawMarkdown = pageMarkdownSections.join('\n\n').trim();
   if (!rawMarkdown) return '';
-  if (pages.length <= 1) return rawMarkdown;
 
   onStatus?.(`Fixing format for ${fileName}…`);
-  const chunks = chunkMarkdownForFormatFix(rawMarkdown, 7500);
+  const chunks = chunkMarkdownForFormatFix(rawMarkdown, 42000);
   const fixedChunks: string[] = [];
   let prevContext = '';
   for (const chunk of chunks) {

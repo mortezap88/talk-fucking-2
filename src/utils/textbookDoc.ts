@@ -13,7 +13,6 @@ import {
   unwrapSoftWrappedMarkdownLines,
 } from './textbookLayout';
 import {
-  canStartUnfencedDiagramLine,
   isDiagramCodeLanguage,
   matchUnfencedDiagramBlock,
 } from './diagramLayout';
@@ -1071,42 +1070,6 @@ function findNextNonBlankNodeIndex(nodes: TextbookDocNode[], fromIdx: number): n
   return -1;
 }
 
-function findPrevNonBlankNodeIndex(nodes: TextbookDocNode[], fromIdx: number): number {
-  for (let k = fromIdx; k >= 0; k--) {
-    const n = nodes[k];
-    if (n.kind === 'line' && n.style === 'normal' && !n.text.trim()) continue;
-    return k;
-  }
-  return -1;
-}
-
-function isFollowedByMarkdownTable(nodes: TextbookDocNode[], afterIdx: number): boolean {
-  const hdrIdx = findNextNonBlankNodeIndex(nodes, afterIdx + 1);
-  if (hdrIdx === -1) return false;
-  const hdr = nodes[hdrIdx];
-  if (hdr.kind !== 'line' || hdr.style !== 'normal' || !isPipeTableRowCandidate(hdr.text)) {
-    return false;
-  }
-  const sepIdx = findNextNonBlankNodeIndex(nodes, hdrIdx + 1);
-  if (sepIdx === -1) return false;
-  const sep = nodes[sepIdx];
-  return sep.kind === 'line' && sep.style === 'normal' && isMarkdownTableSeparatorLine(sep.text);
-}
-
-function isTableOrChartIntroText(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  if (/[:：](?:\*{1,2}|_{1,2})?$/.test(trimmed)) return true;
-  const mentionsChartOrTable =
-    /(?:جدول|نمودار|چارت|مقایسه|فهرست|table|chart|comparison|diagram|matrix|schedule|summary)/i.test(
-      trimmed
-    );
-  if (mentionsChartOrTable && trimmed.length <= 140 && !/[.!?؟؛]$/.test(trimmed)) {
-    return true;
-  }
-  return trimmed.length <= 90 && !/[.!?؟؛]$/.test(trimmed);
-}
-
 /**
  * Auto-nests flat sub-bullets, lettered sub-items (`- ...`, `• ...`, `a. ...`, `الف. ...`),
  * bridging colon lead-ins, and explanatory prose beneath numbered steps (`1.`, `2.`, ...) when source
@@ -1273,17 +1236,6 @@ export function inferNestedListHierarchy(
           // Do not swallow an orphan `ب.`/`ج.` after a numbered sequence when no `الف.` opened a sub-list inside this item
           break;
         }
-      } else if (
-        cur.style === 'bullet' &&
-        cur.indent <= baseIndent &&
-        lastNonEmptyInside.style === 'num' &&
-        !/[:：](?:\*{1,2}|_{1,2})?$/.test(lastNonEmptyInside.text.trim()) &&
-        peekNextContinuingNumSibling(result, j + 1, baseIndent, lastNumVal) === -1 &&
-        isFollowedByMarkdownTable(result, j)
-      ) {
-        // Standalone unindented bullet after a period-ended final numbered step that directly
-        // introduces a Markdown table is a sibling lead-in for that table, not part of the last step.
-        break;
       }
       endIdx = j;
       lastNonEmptyInside = cur;
@@ -1439,116 +1391,6 @@ export function inferNestedListHierarchy(
     if (cur.kind === 'line' && cur.style === 'alpha_fa' && cur.indent === 0) {
       cur.style = 'num';
     }
-  }
-
-  // Nest Markdown pipe tables and fenced diagrams under the list item (or nested intro prose)
-  // that directly introduces them so parent rails enclose charts/tables without ambiguity.
-  let scan = 0;
-  while (scan < result.length) {
-    const start = result[scan];
-    if (start.kind !== 'line' || start.style !== 'normal') {
-      scan++;
-      continue;
-    }
-
-    const fenceOpen = start.text.trim().match(/^```([a-zA-Z0-9_-]+)\s*$/);
-    if (fenceOpen && isDiagramCodeLanguage(fenceOpen[1])) {
-      let closeIdx = -1;
-      for (let j = scan + 1; j < result.length; j++) {
-        const cand = result[j];
-        if (cand.kind !== 'line' || cand.style !== 'normal') break;
-        if (/^```\s*$/.test(cand.text.trim())) {
-          closeIdx = j;
-          break;
-        }
-      }
-      if (closeIdx > scan) {
-        const prevIdx = findPrevNonBlankNodeIndex(result, scan - 1);
-        const prev = prevIdx !== -1 ? result[prevIdx] : undefined;
-        if (
-          prev &&
-          prev.kind === 'line' &&
-          ((isListStyle(prev.style) &&
-            (prev.indent > 0 || isTableOrChartIntroText(prev.text))) ||
-            (prev.style === 'normal' && prev.indent > 0 && isTableOrChartIntroText(prev.text)))
-        ) {
-          const targetIndent = isListStyle(prev.style)
-            ? Math.min(MAX_INDENT, prev.indent + 1)
-            : prev.indent;
-          for (let j = scan; j <= closeIdx; j++) {
-            const line = result[j] as TextbookDocLineNode;
-            line.indent = Math.max(line.indent, targetIndent);
-          }
-        }
-        scan = closeIdx + 1;
-        continue;
-      }
-    }
-
-    if (isPipeTableRowCandidate(start.text)) {
-      const sepIdx = findNextNonBlankNodeIndex(result, scan + 1);
-      const sep = sepIdx !== -1 ? result[sepIdx] : undefined;
-      if (sep && sep.kind === 'line' && sep.style === 'normal' && isMarkdownTableSeparatorLine(sep.text)) {
-        let tblEnd = sepIdx;
-        let j = sepIdx + 1;
-        while (j < result.length) {
-          const rowCand = result[j];
-          if (rowCand.kind !== 'line' || rowCand.style !== 'normal') break;
-          if (!rowCand.text.trim()) {
-            const nextNonBlank = findNextNonBlankNodeIndex(result, j + 1);
-            const nextRow = nextNonBlank !== -1 ? result[nextNonBlank] : undefined;
-            if (
-              !nextRow ||
-              nextRow.kind !== 'line' ||
-              nextRow.style !== 'normal' ||
-              !isPipeTableRowCandidate(nextRow.text)
-            ) {
-              break;
-            }
-            const afterNext = findNextNonBlankNodeIndex(result, nextNonBlank + 1);
-            const afterRow = afterNext !== -1 ? result[afterNext] : undefined;
-            if (
-              afterRow &&
-              afterRow.kind === 'line' &&
-              afterRow.style === 'normal' &&
-              isMarkdownTableSeparatorLine(afterRow.text)
-            ) {
-              break;
-            }
-            j = nextNonBlank;
-            continue;
-          }
-          if (!isPipeTableRowCandidate(rowCand.text)) break;
-          tblEnd = j;
-          j++;
-        }
-
-        const prevIdx = findPrevNonBlankNodeIndex(result, scan - 1);
-        const prev = prevIdx !== -1 ? result[prevIdx] : undefined;
-        if (
-          prev &&
-          prev.kind === 'line' &&
-          ((isListStyle(prev.style) &&
-            (prev.indent > 0 || isTableOrChartIntroText(prev.text))) ||
-            (prev.style === 'normal' && prev.indent > 0 && isTableOrChartIntroText(prev.text)))
-        ) {
-          const targetIndent = isListStyle(prev.style)
-            ? Math.min(MAX_INDENT, prev.indent + 1)
-            : prev.indent;
-          for (let k = scan; k <= tblEnd; k++) {
-            const line = result[k];
-            if (line.kind === 'line' && (line.text.trim() || k < tblEnd)) {
-              line.indent = Math.max(line.indent, targetIndent);
-            }
-          }
-        }
-
-        scan = tblEnd + 1;
-        continue;
-      }
-    }
-
-    scan++;
   }
 
   return result;
@@ -2825,49 +2667,38 @@ export function buildDocVisualTree(nodes: TextbookDocNode[]): DocVisualTreeNode[
 
       // Group unfenced ASCII/Unicode box diagrams (`┌─┐`, `├──`, `+---+`)
       if (node.style === 'normal') {
-        const nextCand = nodes[cursor];
-        const nextLineText =
-          nextCand &&
-          nextCand.kind === 'line' &&
-          nextCand.style === 'normal' &&
-          getStructuralRank(nextCand) > parentRank &&
-          nextCand.text.trim()
-            ? nextCand.text
-            : undefined;
-        if (canStartUnfencedDiagramLine(node.text, nextLineText)) {
-          const contiguousStrings: string[] = [node.text];
-          let maxRun = cursor;
-          while (maxRun < nodes.length) {
-            const cand = nodes[maxRun];
-            if (cand.kind !== 'line' || cand.style !== 'normal') break;
-            if (getStructuralRank(cand) <= parentRank) break;
-            if (!cand.text.trim()) break;
-            contiguousStrings.push(cand.text);
-            maxRun++;
-          }
-          const diagRelEnd = matchUnfencedDiagramBlock(contiguousStrings, 0);
-          if (diagRelEnd > 0) {
-            const sourceNodes: Array<{ node: TextbookDocLineNode; nodeIndex: number }> = [
-              { node, nodeIndex: nodeIdx },
-            ];
-            for (let offset = 1; offset < diagRelEnd; offset++) {
-              const targetIdx = nodeIdx + offset;
-              sourceNodes.push({
-                node: nodes[targetIdx] as TextbookDocLineNode,
-                nodeIndex: targetIdx,
-              });
-            }
-            cursor = nodeIdx + diagRelEnd;
-            out.push({
-              kind: 'diagram',
-              id: node.id,
-              depth: effectiveDepth,
-              label: 'Diagram',
-              content: contiguousStrings.slice(0, diagRelEnd).join('\n'),
-              sourceNodes,
+        const contiguousStrings: string[] = [node.text];
+        let maxRun = cursor;
+        while (maxRun < nodes.length) {
+          const cand = nodes[maxRun];
+          if (cand.kind !== 'line' || cand.style !== 'normal') break;
+          if (getStructuralRank(cand) <= parentRank) break;
+          if (!cand.text.trim()) break;
+          contiguousStrings.push(cand.text);
+          maxRun++;
+        }
+        const diagRelEnd = matchUnfencedDiagramBlock(contiguousStrings, 0);
+        if (diagRelEnd > 0) {
+          const sourceNodes: Array<{ node: TextbookDocLineNode; nodeIndex: number }> = [
+            { node, nodeIndex: nodeIdx },
+          ];
+          for (let offset = 1; offset < diagRelEnd; offset++) {
+            const targetIdx = nodeIdx + offset;
+            sourceNodes.push({
+              node: nodes[targetIdx] as TextbookDocLineNode,
+              nodeIndex: targetIdx,
             });
-            continue;
           }
+          cursor = nodeIdx + diagRelEnd;
+          out.push({
+            kind: 'diagram',
+            id: node.id,
+            depth: effectiveDepth,
+            label: 'Diagram',
+            content: contiguousStrings.slice(0, diagRelEnd).join('\n'),
+            sourceNodes,
+          });
+          continue;
         }
       }
 
@@ -2969,9 +2800,8 @@ export function buildDocVisualTree(nodes: TextbookDocNode[]): DocVisualTreeNode[
         }
       }
 
-      // Look ahead (skipping intervening blank lines): does this list/quote line have indented children?
-      const nextNonBlankIdx = findNextNonBlankNodeIndex(nodes, cursor);
-      const nextNode = nextNonBlankIdx !== -1 ? nodes[nextNonBlankIdx] : undefined;
+      // Look ahead: does this list/quote line have directly indented child lines?
+      const nextNode = nodes[cursor];
       const nextIsDeeper =
         nextNode &&
         nextNode.kind === 'line' &&
@@ -3009,8 +2839,7 @@ export function buildDocVisualTree(nodes: TextbookDocNode[]): DocVisualTreeNode[
           if (cand.indent !== node.indent) break;
           if ((cand.boxVariant || 'quote') !== variant) break;
           if ((cand.boxId || '') !== (node.boxId || '')) break;
-          const afterNonBlankIdx = findNextNonBlankNodeIndex(nodes, cursor + 1);
-          const afterCand = afterNonBlankIdx !== -1 ? nodes[afterNonBlankIdx] : undefined;
+          const afterCand = nodes[cursor + 1];
           if (
             afterCand &&
             afterCand.kind === 'line' &&

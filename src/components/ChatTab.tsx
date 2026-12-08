@@ -1,6 +1,4 @@
 import {
-  memo,
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -129,268 +127,6 @@ interface ChatTabProps {
   onTranscribeAudio: (blob: Blob, previousTranscript?: string) => Promise<string>;
   ttsVoice?: TtsVoice;
 }
-
-interface ChatMessageRowProps {
-  msg: ChatMessage;
-  topGapClass: string;
-  isMessageContextTarget: boolean;
-  contextTargetAttachmentId: string | null;
-  savedQuestionNormalized: Set<string>;
-  brokenImageIds: Record<string, boolean>;
-  onOpenContextMenu: (e: ReactMouseEvent<HTMLElement>, target: ChatContextTarget) => void;
-  onToggleSuggestedQa: (suggestion: ParsedQaSuggestion, checked: boolean) => void;
-  onPreviewImage: (src: string, name: string) => void;
-  onPreviewTextDoc: (name: string, content: string) => void;
-  onMarkImageBroken: (attachmentId: string) => void;
-}
-
-const ChatMessageRow = memo(function ChatMessageRow({
-  msg,
-  topGapClass,
-  isMessageContextTarget,
-  contextTargetAttachmentId,
-  savedQuestionNormalized,
-  brokenImageIds,
-  onOpenContextMenu,
-  onToggleSuggestedQa,
-  onPreviewImage,
-  onPreviewTextDoc,
-  onMarkImageBroken,
-}: ChatMessageRowProps) {
-  if (msg.memoryStage) {
-    return (
-      <div
-        onContextMenu={(e) =>
-          onOpenContextMenu(e, {
-            kind: 'message',
-            messageId: msg.id,
-            selectedText: (window.getSelection()?.toString() || '').trim(),
-          })
-        }
-        className={`${topGapClass} max-w-[68rem] mx-auto p-3.5 rounded-xl border bg-white/80 dark:bg-slate-900/60 text-xs text-slate-600 dark:text-slate-300 space-y-1 transition-shadow ${
-          isMessageContextTarget
-            ? 'border-red-300 dark:border-red-700 ring-2 ring-red-400/35'
-            : 'border-slate-200 dark:border-slate-800'
-        }`}
-      >
-        <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 font-medium">
-          <span>Legacy Embedded Memory · Stage {msg.memoryStage}</span>
-        </div>
-        <p className="leading-relaxed text-slate-700 dark:text-slate-300">{msg.content}</p>
-      </div>
-    );
-  }
-
-  const isUser = msg.role === 'user';
-  const assistantSegments = useMemo(
-    () => (!isUser ? splitAssistantMessageByQa(msg.content) : null),
-    [isUser, msg.content]
-  );
-  const hasInlineQa = Boolean(assistantSegments?.some((s) => s.type === 'qa'));
-  const canDeleteSingleAtt = Boolean(
-    msg.content.trim() || (msg.attachments?.length ?? 0) > 1
-  );
-
-  return (
-    <div className={`${topGapClass} flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-      <div
-        onContextMenu={(e) =>
-          onOpenContextMenu(e, {
-            kind: 'message',
-            messageId: msg.id,
-            selectedText: (window.getSelection()?.toString() || '').trim(),
-          })
-        }
-        className={`${
-          isUser
-            ? 'max-w-[85%] px-1 py-0.5 text-slate-900 dark:text-slate-100 rounded-xl'
-            : 'max-w-[68rem] w-full rounded-xl px-4 py-2.5 border bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
-        } ${
-          isMessageContextTarget
-            ? 'ring-2 ring-red-400/45 dark:ring-red-500/45 transition-shadow'
-            : ''
-        }`}
-      >
-        {hasInlineQa && assistantSegments ? (
-          <div className="space-y-3">
-            {assistantSegments.map((seg, sIdx) => {
-              if (seg.type === 'markdown') {
-                return (
-                  <RichMessage
-                    key={`${msg.id}_md_${sIdx}`}
-                    content={seg.content}
-                    variant="assistant"
-                  />
-                );
-              }
-              const item = seg.suggestion;
-              const isChecked = savedQuestionNormalized.has(
-                item.question.trim().toLowerCase()
-              );
-              const qaSample = `${item.question} ${item.answer}`;
-              const qaDir = detectDominantDirection(qaSample, 'ltr');
-              const isPersianQa = /[\u0600-\u06FF]/.test(qaSample);
-              return (
-                <div
-                  key={`${msg.id}_qa_${sIdx}`}
-                  dir={qaDir}
-                  className={`rounded-xl border p-3.5 transition-colors space-y-2 ${
-                    isChecked
-                      ? 'bg-sky-50/75 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700'
-                      : 'bg-slate-50/80 dark:bg-slate-950/55 border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 flex items-start gap-2.5 text-[15px] leading-relaxed">
-                      {item.marker ? (
-                        <span className="shrink-0 min-w-[1.45rem] h-[1.45rem] px-1 mt-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200/85 dark:border-sky-800/75 text-xs font-semibold tabular-nums text-sky-700 dark:text-sky-300 inline-flex items-center justify-center">
-                          {item.marker}
-                        </span>
-                      ) : null}
-                      <div
-                        dir="auto"
-                        className="bidi-plaintext flex-1 min-w-0 font-medium text-slate-900 dark:text-slate-100"
-                      >
-                        <RichInlineText
-                          text={item.question}
-                          variant="assistant"
-                          parentDir={qaDir}
-                        />
-                      </div>
-                    </div>
-                    <label
-                      title="Check to add to your Questions list & EXAM flashcards"
-                      className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer select-none transition-colors ${
-                        isChecked
-                          ? 'bg-sky-100/85 dark:bg-sky-900/55 border-sky-300 dark:border-sky-700 text-sky-800 dark:text-sky-200'
-                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-300 dark:hover:border-sky-700'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        aria-label={`Save question to list: ${item.question}`}
-                        onChange={(e) => onToggleSuggestedQa(item, e.target.checked)}
-                        className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer"
-                      />
-                      <span>{isChecked ? 'Saved' : 'Save to list'}</span>
-                    </label>
-                  </div>
-
-                  <div className="text-xs sm:text-[13.5px] text-slate-700 dark:text-slate-300 leading-relaxed ps-0.5">
-                    <span className="font-semibold text-slate-700 dark:text-slate-300">
-                      {isPersianQa ? 'پاسخ:' : 'Answer:'}{' '}
-                    </span>
-                    <div className="mt-1">
-                      <RichMessage content={item.answer} variant="assistant" />
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <RichMessage
-            content={msg.content}
-            variant={isUser ? 'user' : 'assistant'}
-          />
-        )}
-
-        {/* Image & document attachments */}
-        {msg.attachments && msg.attachments.length > 0 ? (
-          <div className="mt-2.5 flex flex-wrap gap-2">
-            {msg.attachments
-              .filter((a) => a.kind === 'image' && a.dataUrl)
-              .map((img) => {
-                const isAttTarget = contextTargetAttachmentId === img.id;
-                return brokenImageIds[img.id] ? (
-                  <div
-                    key={img.id}
-                    onContextMenu={(e) =>
-                      onOpenContextMenu(e, {
-                        kind: 'messageAttachment',
-                        messageId: msg.id,
-                        attachmentId: img.id,
-                        attachmentKind: 'image',
-                        canDeleteOnlyAttachment: canDeleteSingleAtt,
-                      })
-                    }
-                    className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200 ${
-                      isAttTarget
-                        ? 'border-red-400 ring-2 ring-red-400/45'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    <ImageIcon className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                    <span className="max-w-[14rem] truncate">{img.name}</span>
-                  </div>
-                ) : (
-                  <button
-                    key={img.id}
-                    type="button"
-                    onClick={() => onPreviewImage(img.dataUrl!, img.name)}
-                    onContextMenu={(e) =>
-                      onOpenContextMenu(e, {
-                        kind: 'messageAttachment',
-                        messageId: msg.id,
-                        attachmentId: img.id,
-                        attachmentKind: 'image',
-                        canDeleteOnlyAttachment: canDeleteSingleAtt,
-                      })
-                    }
-                    aria-label={`Zoom image ${img.name}`}
-                    className={`group relative rounded-lg overflow-hidden border bg-white dark:bg-slate-950 focus-visible:outline-2 focus-visible:outline-sky-500 ${
-                      isAttTarget
-                        ? 'border-red-400 ring-2 ring-red-400/45'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    <img
-                      src={img.dataUrl}
-                      alt={img.name}
-                      referrerPolicy="no-referrer"
-                      onError={() => onMarkImageBroken(img.id)}
-                      className="h-32 w-48 object-cover transition-transform duration-150 group-hover:scale-105"
-                    />
-                  </button>
-                );
-              })}
-            {msg.attachments
-              .filter((a) => a.kind === 'text' && a.textContent)
-              .map((docAtt) => {
-                const isDocTarget = contextTargetAttachmentId === docAtt.id;
-                return (
-                  <button
-                    key={docAtt.id}
-                    type="button"
-                    onClick={() => onPreviewTextDoc(docAtt.name, docAtt.textContent || '')}
-                    onContextMenu={(e) =>
-                      onOpenContextMenu(e, {
-                        kind: 'messageAttachment',
-                        messageId: msg.id,
-                        attachmentId: docAtt.id,
-                        attachmentKind: 'file',
-                        canDeleteOnlyAttachment: canDeleteSingleAtt,
-                      })
-                    }
-                    aria-label={`Preview attached file ${docAtt.name}`}
-                    className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 hover:border-sky-300 dark:hover:border-sky-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors focus-visible:outline-2 focus-visible:outline-sky-500 ${
-                      isDocTarget
-                        ? 'border-red-400 ring-2 ring-red-400/45'
-                        : 'border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
-                    <span className="max-w-[15rem] truncate">{docAtt.name}</span>
-                  </button>
-                );
-              })}
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-});
 
 export function ChatTab({
   chatId,
@@ -707,29 +443,21 @@ export function ChatTab({
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    let lastObservedWidth = el.clientWidth;
     const syncHeight = () => {
       if (isComposerMorphing || !el.value) {
-        if (el.style.height !== '32px') el.style.height = '32px';
-        if (el.style.overflowY !== 'hidden') el.style.overflowY = 'hidden';
+        el.style.height = '32px';
+        el.style.overflowY = 'hidden';
         return;
       }
       const borderHeight = el.offsetHeight - el.clientHeight;
       el.style.height = '32px';
       const { heightPx, overflowY } = computeComposerLayout(el.scrollHeight, borderHeight, 32, 180);
-      const nextHeight = `${heightPx}px`;
-      if (el.style.height !== nextHeight) el.style.height = nextHeight;
-      if (el.style.overflowY !== overflowY) el.style.overflowY = overflowY;
+      el.style.height = `${heightPx}px`;
+      el.style.overflowY = overflowY;
     };
     syncHeight();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      const w = el.clientWidth;
-      if (w !== lastObservedWidth) {
-        lastObservedWidth = w;
-        syncHeight();
-      }
-    });
+    const ro = new ResizeObserver(syncHeight);
     ro.observe(el);
     return () => ro.disconnect();
   }, [input, chatId, isComposerMorphing]);
@@ -800,30 +528,18 @@ export function ChatTab({
     );
   }, [contextMenu]);
 
-  const openChatContextMenu = useCallback(
-    (e: ReactMouseEvent<HTMLElement>, target: ChatContextTarget) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setContextMenu({
-        clientX: e.clientX,
-        clientY: e.clientY,
-        target,
-      });
-    },
-    []
-  );
-
-  const handlePreviewImage = useCallback((src: string, name: string) => {
-    setLightboxImage({ src, name });
-  }, []);
-
-  const handlePreviewTextDoc = useCallback((name: string, content: string) => {
-    setPreviewTextDoc({ name, content });
-  }, []);
-
-  const handleMarkImageBroken = useCallback((attachmentId: string) => {
-    setBrokenImageIds((prev) => (prev[attachmentId] ? prev : { ...prev, [attachmentId]: true }));
-  }, []);
+  const openChatContextMenu = (
+    e: ReactMouseEvent<HTMLElement>,
+    target: ChatContextTarget
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      target,
+    });
+  };
 
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
@@ -835,8 +551,7 @@ export function ChatTab({
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const next = distance > 140;
-    setShowJumpBottom((prev) => (prev === next ? prev : next));
+    setShowJumpBottom(distance > 140);
   };
 
   useEffect(() => {
@@ -1849,30 +1564,259 @@ export function ChatTab({
               !msg.memoryStage &&
               prevMsg?.role === msg.role;
             const topGapClass = idx === 0 ? '' : isSameSender ? 'mt-1.5' : 'mt-3.5';
+
+            if (msg.memoryStage) {
+              const isMemoryTarget =
+                contextMenu?.target.kind === 'message' &&
+                contextMenu.target.messageId === msg.id;
+              return (
+                <div
+                  key={msg.id}
+                  onContextMenu={(e) =>
+                    openChatContextMenu(e, {
+                      kind: 'message',
+                      messageId: msg.id,
+                      selectedText: (window.getSelection()?.toString() || '').trim(),
+                    })
+                  }
+                  className={`${topGapClass} max-w-[68rem] mx-auto p-3.5 rounded-xl border bg-white/80 dark:bg-slate-900/60 text-xs text-slate-600 dark:text-slate-300 space-y-1 transition-shadow ${
+                    isMemoryTarget
+                      ? 'border-red-300 dark:border-red-700 ring-2 ring-red-400/35'
+                      : 'border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 font-medium">
+                    <span>Legacy Embedded Memory · Stage {msg.memoryStage}</span>
+                  </div>
+                  <p className="leading-relaxed text-slate-700 dark:text-slate-300">{msg.content}</p>
+                </div>
+              );
+            }
+
+            const isUser = msg.role === 'user';
+            const assistantSegments = !isUser ? splitAssistantMessageByQa(msg.content) : null;
+            const hasInlineQa = Boolean(assistantSegments?.some((s) => s.type === 'qa'));
             const isMessageContextTarget =
               contextMenu?.target.kind === 'message' &&
               contextMenu.target.messageId === msg.id;
-            const contextTargetAttachmentId =
-              contextMenu?.target.kind === 'messageAttachment' &&
-              contextMenu.target.messageId === msg.id
-                ? contextMenu.target.attachmentId
-                : null;
+            const canDeleteSingleAtt = Boolean(
+              msg.content.trim() || (msg.attachments?.length ?? 0) > 1
+            );
 
             return (
-              <ChatMessageRow
-                key={msg.id}
-                msg={msg}
-                topGapClass={topGapClass}
-                isMessageContextTarget={isMessageContextTarget}
-                contextTargetAttachmentId={contextTargetAttachmentId}
-                savedQuestionNormalized={savedQuestionNormalized}
-                brokenImageIds={brokenImageIds}
-                onOpenContextMenu={openChatContextMenu}
-                onToggleSuggestedQa={onToggleSuggestedQa}
-                onPreviewImage={handlePreviewImage}
-                onPreviewTextDoc={handlePreviewTextDoc}
-                onMarkImageBroken={handleMarkImageBroken}
-              />
+              <div key={msg.id} className={`${topGapClass} flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                <div
+                  onContextMenu={(e) =>
+                    openChatContextMenu(e, {
+                      kind: 'message',
+                      messageId: msg.id,
+                      selectedText: (window.getSelection()?.toString() || '').trim(),
+                    })
+                  }
+                  className={`${
+                    isUser
+                      ? 'max-w-[85%] px-1 py-0.5 text-slate-900 dark:text-slate-100 rounded-xl'
+                      : 'max-w-[68rem] w-full rounded-xl px-4 py-2.5 border bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
+                  } ${
+                    isMessageContextTarget
+                      ? 'ring-2 ring-red-400/45 dark:ring-red-500/45 transition-shadow'
+                      : ''
+                  }`}
+                >
+                  {hasInlineQa && assistantSegments ? (
+                    <div className="space-y-3">
+                      {assistantSegments.map((seg, sIdx) => {
+                        if (seg.type === 'markdown') {
+                          return (
+                            <RichMessage
+                              key={`${msg.id}_md_${sIdx}`}
+                              content={seg.content}
+                              variant="assistant"
+                            />
+                          );
+                        }
+                        const item = seg.suggestion;
+                        const isChecked = savedQuestionNormalized.has(
+                          item.question.trim().toLowerCase()
+                        );
+                        const qaSample = `${item.question} ${item.answer}`;
+                        const qaDir = detectDominantDirection(qaSample, 'ltr');
+                        const isPersianQa = /[\u0600-\u06FF]/.test(qaSample);
+                        return (
+                          <div
+                            key={`${msg.id}_qa_${sIdx}`}
+                            dir={qaDir}
+                            className={`rounded-xl border p-3.5 transition-colors space-y-2 ${
+                              isChecked
+                                ? 'bg-sky-50/75 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700'
+                                : 'bg-slate-50/80 dark:bg-slate-950/55 border-slate-200 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 flex-1 flex items-start gap-2.5 text-[15px] leading-relaxed">
+                                {item.marker ? (
+                                  <span className="shrink-0 min-w-[1.45rem] h-[1.45rem] px-1 mt-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 border border-sky-200/85 dark:border-sky-800/75 text-xs font-semibold tabular-nums text-sky-700 dark:text-sky-300 inline-flex items-center justify-center">
+                                    {item.marker}
+                                  </span>
+                                ) : null}
+                                <div
+                                  dir="auto"
+                                  className="bidi-plaintext flex-1 min-w-0 font-medium text-slate-900 dark:text-slate-100"
+                                >
+                                  <RichInlineText
+                                    text={item.question}
+                                    variant="assistant"
+                                    parentDir={qaDir}
+                                  />
+                                </div>
+                              </div>
+                              <label
+                                title="Check to add to your Questions list & EXAM flashcards"
+                                className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium cursor-pointer select-none transition-colors ${
+                                  isChecked
+                                    ? 'bg-sky-100/85 dark:bg-sky-900/55 border-sky-300 dark:border-sky-700 text-sky-800 dark:text-sky-200'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-300 dark:hover:border-sky-700'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  aria-label={`Save question to list: ${item.question}`}
+                                  onChange={(e) => onToggleSuggestedQa(item, e.target.checked)}
+                                  className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                                />
+                                <span>{isChecked ? 'Saved' : 'Save to list'}</span>
+                              </label>
+                            </div>
+
+                            <div className="text-xs sm:text-[13.5px] text-slate-700 dark:text-slate-300 leading-relaxed ps-0.5">
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                {isPersianQa ? 'پاسخ:' : 'Answer:'}{' '}
+                              </span>
+                              <div className="mt-1">
+                                <RichMessage content={item.answer} variant="assistant" />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <RichMessage
+                      content={msg.content}
+                      variant={isUser ? 'user' : 'assistant'}
+                    />
+                  )}
+
+                  {/* Image & document attachments */}
+                  {msg.attachments && msg.attachments.length > 0 ? (
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      {msg.attachments
+                        .filter((a) => a.kind === 'image' && a.dataUrl)
+                        .map((img) => {
+                          const isAttTarget =
+                            contextMenu?.target.kind === 'messageAttachment' &&
+                            contextMenu.target.messageId === msg.id &&
+                            contextMenu.target.attachmentId === img.id;
+                          return brokenImageIds[img.id] ? (
+                            <div
+                              key={img.id}
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: img.id,
+                                  attachmentKind: 'image',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
+                              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 text-xs text-slate-700 dark:text-slate-200 ${
+                                isAttTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <ImageIcon className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                              <span className="max-w-[14rem] truncate">{img.name}</span>
+                            </div>
+                          ) : (
+                            <button
+                              key={img.id}
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({ src: img.dataUrl!, name: img.name })
+                              }
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: img.id,
+                                  attachmentKind: 'image',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
+                              aria-label={`Zoom image ${img.name}`}
+                              className={`group relative rounded-lg overflow-hidden border bg-white dark:bg-slate-950 focus-visible:outline-2 focus-visible:outline-sky-500 ${
+                                isAttTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <img
+                                src={img.dataUrl}
+                                alt={img.name}
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setBrokenImageIds((prev) => ({ ...prev, [img.id]: true }))
+                                }
+                                className="h-32 w-48 object-cover transition-transform duration-150 group-hover:scale-105"
+                              />
+                            </button>
+                          );
+                        })}
+                      {msg.attachments
+                        .filter((a) => a.kind === 'text' && a.textContent)
+                        .map((docAtt) => {
+                          const isDocTarget =
+                            contextMenu?.target.kind === 'messageAttachment' &&
+                            contextMenu.target.messageId === msg.id &&
+                            contextMenu.target.attachmentId === docAtt.id;
+                          return (
+                            <button
+                              key={docAtt.id}
+                              type="button"
+                              onClick={() =>
+                                setPreviewTextDoc({
+                                  name: docAtt.name,
+                                  content: docAtt.textContent || '',
+                                })
+                              }
+                              onContextMenu={(e) =>
+                                openChatContextMenu(e, {
+                                  kind: 'messageAttachment',
+                                  messageId: msg.id,
+                                  attachmentId: docAtt.id,
+                                  attachmentKind: 'file',
+                                  canDeleteOnlyAttachment: canDeleteSingleAtt,
+                                })
+                              }
+                              aria-label={`Preview attached file ${docAtt.name}`}
+                              className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border bg-white dark:bg-slate-900 hover:border-sky-300 dark:hover:border-sky-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors focus-visible:outline-2 focus-visible:outline-sky-500 ${
+                                isDocTarget
+                                  ? 'border-red-400 ring-2 ring-red-400/45'
+                                  : 'border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                              <span className="max-w-[15rem] truncate">{docAtt.name}</span>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  ) : null}
+
+                </div>
+              </div>
             );
           })}
 

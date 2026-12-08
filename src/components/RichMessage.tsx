@@ -31,7 +31,6 @@ import {
   Workflow,
 } from 'lucide-react';
 import { parseMessageSegments } from '../utils/qaParser';
-import { splitPlainTextWithBareLatex } from '../utils/formatters';
 import {
   isDiagramCodeLanguage,
   matchUnfencedDiagramBlock,
@@ -347,31 +346,11 @@ function PathwaySpan({
   const uid = useId().replace(/:/g, '');
 
   const recomputeConnectors = useMemo(() => {
-    const arePathsEqual = (a: PathwayConnector[], b: PathwayConnector[]) => {
-      if (a === b) return true;
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) {
-        const pa = a[i];
-        const pb = b[i];
-        if (
-          pa.id !== pb.id ||
-          pa.d !== pb.d ||
-          pa.startX !== pb.startX ||
-          pa.startY !== pb.startY ||
-          pa.isWrap !== pb.isWrap ||
-          pa.isBidirectional !== pb.isBidirectional
-        ) {
-          return false;
-        }
-      }
-      return true;
-    };
-
     return () => {
       const container = containerRef.current;
       if (!container || steps.length < 2) {
-        setPaths((prev) => (prev.length === 0 ? prev : []));
-        setIsMultiRow((prev) => (prev ? false : prev));
+        setPaths([]);
+        setIsMultiRow(false);
         return;
       }
       const cRect = container.getBoundingClientRect();
@@ -395,8 +374,8 @@ function PathwaySpan({
         flowDir,
         containerWidth: cRect.width,
       });
-      setPaths((prev) => (arePathsEqual(prev, computed.paths) ? prev : computed.paths));
-      setIsMultiRow((prev) => (prev === computed.isMultiRow ? prev : computed.isMultiRow));
+      setPaths(computed.paths);
+      setIsMultiRow(computed.isMultiRow);
     };
   }, [flowDir, steps]);
 
@@ -561,6 +540,9 @@ const INLINE_TOKEN_RE =
 
 const TEXTBOOK_CHIP_RE = /^\[\[\s*IMG[-_\s]?(\d+)\s*\]\]$/i;
 
+const BARE_INLINE_LATEX_RE =
+  /(?:[A-Za-z0-9_()[\]^*/.+\-%]+\s*=\s*)?[A-Za-z0-9_()[\]^*/.+\-% ]*\\(?:frac\{[^{}]+\}\{[^{}]+\}|sqrt\{[^{}]+\}|times|div|cdot|pm|neq|leq|geq|approx|Omega|mu|alpha|beta|gamma|Delta|Sigma)(?:\s*[A-Za-z0-9_()[\]^*/.=+\-%]+)*/g;
+
 function pushPlainTextWithBareMath(
   chunk: string,
   nodes: ReactNode[],
@@ -568,20 +550,95 @@ function pushPlainTextWithBareMath(
   keyPrefix: string
 ) {
   if (!chunk) return;
-  const spans = splitPlainTextWithBareLatex(chunk);
+  if (!chunk.includes('\\')) {
+    nodes.push(chunk);
+    return;
+  }
+
+  BARE_INLINE_LATEX_RE.lastIndex = 0;
+  let lastIdx = 0;
   let seq = 0;
-  for (const span of spans) {
-    if (span.kind === 'text') {
-      nodes.push(span.value);
-    } else {
+  let m: RegExpExecArray | null;
+
+  while ((m = BARE_INLINE_LATEX_RE.exec(chunk)) !== null) {
+    let rawExpr = m[0];
+    let exprStart = m.index;
+    const trimmedLeadingLen = rawExpr.length - rawExpr.trimStart().length;
+    rawExpr = rawExpr.trimStart();
+    exprStart += trimmedLeadingLen;
+
+    // Preserve trailing punctuation or unmatched outer parentheses as plain prose text
+    let trimmedExpr = rawExpr.replace(/[.,;:!?]+$/, '');
+    while (trimmedExpr.startsWith('(')) {
+      const closeCount = (trimmedExpr.match(/\)/g) || []).length;
+      const openCount = (trimmedExpr.match(/\(/g) || []).length;
+      if (openCount > closeCount) {
+        const afterDrop = trimmedExpr.slice(1);
+        const afterTrim = afterDrop.trimStart();
+        exprStart += 1 + (afterDrop.length - afterTrim.length);
+        trimmedExpr = afterTrim;
+      } else {
+        break;
+      }
+    }
+    while (trimmedExpr.endsWith(')')) {
+      const closeCount = (trimmedExpr.match(/\)/g) || []).length;
+      const openCount = (trimmedExpr.match(/\(/g) || []).length;
+      if (closeCount > openCount) {
+        trimmedExpr = trimmedExpr.slice(0, -1).trimEnd();
+      } else {
+        break;
+      }
+    }
+    // Strip wrapping parens if prose wrote `(I^2 \times R)` or `(5 \times 4 = 20W)`
+    let wrappedInParens = false;
+    if (trimmedExpr.startsWith('(') && trimmedExpr.endsWith(')')) {
+      let depth = 0;
+      let balancedOuter = true;
+      for (let k = 0; k < trimmedExpr.length - 1; k++) {
+        if (trimmedExpr[k] === '(') depth++;
+        else if (trimmedExpr[k] === ')') depth--;
+        if (depth === 0 && k < trimmedExpr.length - 1) {
+          balancedOuter = false;
+          break;
+        }
+      }
+      if (balancedOuter) {
+        wrappedInParens = true;
+      }
+    }
+
+    const beforeText = chunk.slice(lastIdx, exprStart).replace(/\\([!?.#*_~|\\])/g, '$1');
+    if (beforeText) {
+      nodes.push(beforeText);
+    }
+
+    if (wrappedInParens) {
+      nodes.push('(');
       nodes.push(
         <MathSpan
           key={`${keyPrefix}_bm_${seq++}`}
-          expr={span.value}
+          expr={trimmedExpr.slice(1, -1).trim()}
+          variant={variant}
+        />
+      );
+      nodes.push(')');
+    } else if (trimmedExpr) {
+      nodes.push(
+        <MathSpan
+          key={`${keyPrefix}_bm_${seq++}`}
+          expr={trimmedExpr}
           variant={variant}
         />
       );
     }
+
+    lastIdx = exprStart + trimmedExpr.length;
+  }
+
+  const tailText = chunk.slice(lastIdx).replace(/\\([!?.#*_~|\\])/g, '$1');
+  if (tailText) {
+    nodes.push(tailText);
   }
 }
 

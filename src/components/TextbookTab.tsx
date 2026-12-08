@@ -1,12 +1,10 @@
 import {
   memo,
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ClipboardEvent,
   type CSSProperties,
   type DragEvent,
@@ -35,7 +33,6 @@ import { motion } from 'motion/react';
 import type {
   ChatAttachment,
   GeminiModel,
-  TextbookBoxVariant,
   TextbookConvertedBlock,
   TextbookData,
   TextbookFigure,
@@ -63,17 +60,13 @@ import {
 } from '../utils/textbookImages';
 import {
   cleanConsistentFigureCaption,
-  classifyCalloutVariantFromText,
   dedupeAdjacentFigureCaptions,
   extractStandaloneUrlsFromPaste,
   extractUrlsFromDropData,
   formatTextbookImageLabel,
-  isMarkdownTableSeparatorLine,
-  isPipeTableRowCandidate,
   normalizeTextbookHeadingHierarchy,
   restoreTextbookPackageFromFormatFix,
   serializeTextbookPackageForFormatFix,
-  splitMarkdownTableRow,
   unwrapSoftWrappedMarkdownLines,
 } from '../utils/textbookLayout';
 import {
@@ -93,7 +86,6 @@ import {
   isHeadingStyle,
   isListStyle,
   normalizeBoldRanges,
-  parseRawLineToDocNode,
   recomputeListMarkers,
   serializeDocRangeToPlainText,
   serializeTableRowCellsToLineFields,
@@ -738,15 +730,6 @@ const EditableLineText = memo(function EditableLineText({
       return;
     }
 
-    if (
-      (!boldRanges || boldRanges.length === 0) &&
-      el.childNodes.length === 1 &&
-      el.firstChild?.nodeType === Node.TEXT_NODE &&
-      el.firstChild.nodeValue === text
-    ) {
-      return;
-    }
-
     // Remove stray placeholder <br> without disturbing live text nodes if content matches
     const brs = el.querySelectorAll('br[data-empty-br="true"]');
     brs.forEach((br) => br.remove());
@@ -939,7 +922,7 @@ function TextbookDiagramCard({
 }
 
 // ============================================================================
-// Live Token-Streaming Preview Component
+// Progress Shimmer Component
 // ============================================================================
 
 interface TextbookProgressState {
@@ -950,425 +933,39 @@ interface TextbookProgressState {
   stageLabel: string;
 }
 
-interface LiveStreamDisplayState {
-  text: string;
-  settledLen: number;
-  rev: number;
-}
-
-interface LiveStreamStore {
-  subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => LiveStreamDisplayState;
-}
-
-function formatStreamListBadge(style: TextbookDocLineStyle, rawMarker?: string): string {
-  if (style === 'bullet') return '•';
-  const raw = rawMarker || (style === 'alpha_fa' ? 'الف' : style === 'alpha_en' ? 'a' : '1');
-  return raw.replace(/[.)\-–:\s]+$/g, '') || raw;
-}
-
-function renderStreamLineElement({
-  rawLine,
-  idx,
-  isTail,
-  streamDir,
-  quoteState,
-  caretRef,
-  freshCount,
-  streamRev,
-}: {
-  rawLine: string;
-  idx: number;
-  isTail: boolean;
-  streamDir: TextDirection;
-  quoteState: { activeVariant?: TextbookBoxVariant };
-  caretRef: { current: HTMLSpanElement | null };
-  freshCount: number;
-  streamRev: number;
-}): React.ReactNode {
-  const trimmed = rawLine.trim();
-
-  if (!trimmed) {
-    quoteState.activeVariant = undefined;
-    if (isTail) {
-      return (
-        <div key={`st_tail_${idx}`} dir={streamDir} className="min-h-[1.5em] py-[1px]">
-          <span ref={caretRef} aria-hidden="true" className="stream-caret" />
-        </div>
-      );
-    }
-    return <div key={`st_${idx}`} className="h-2" />;
-  }
-
-  // Inline figure marker (`[[IMAGE_BOX: caption]]` or `[[TB_FIG_N]]`)
-  const figMatch = trimmed.match(/^(?:>\s*)?\[\[(?:IMAGE_BOX:\s*([^\]]*)|TB_FIG_(\d+))\]\]$/i);
-  if (figMatch) {
-    const figCaption = (figMatch[1] || '').trim();
-    return (
-      <div
-        key={`st_${idx}`}
-        dir={streamDir}
-        className="stream-line-enter my-2 flex items-center gap-2 rounded-[10px] border border-dashed border-sky-300/80 dark:border-sky-700/70 bg-sky-50/45 dark:bg-sky-950/20 px-3 py-2 text-xs text-sky-800 dark:text-sky-200"
-      >
-        <ImagePlus className="w-3.5 h-3.5 shrink-0 opacity-75" />
-        <span className="truncate">{figCaption || 'Figure box'}</span>
-        {isTail ? <span ref={caretRef} aria-hidden="true" className="stream-caret" /> : null}
-      </div>
-    );
-  }
-
-  // Hide raw Markdown table separator rows (`| :--- | :--- |`) during streaming
-  if (isMarkdownTableSeparatorLine(trimmed)) {
-    return isTail ? (
-      <div key={`st_${idx}`} dir={streamDir} className="py-0.5">
-        <span ref={caretRef} aria-hidden="true" className="stream-caret" />
-      </div>
-    ) : null;
-  }
-
-  // Compact table row preview while streaming
-  if (isPipeTableRowCandidate(trimmed)) {
-    const cells = splitMarkdownTableRow(trimmed);
-    return (
-      <div
-        key={`st_${idx}`}
-        dir={streamDir}
-        className={`${isTail ? '' : 'stream-line-enter'} grid gap-2 rounded-lg border border-slate-200/85 dark:border-slate-700/80 bg-slate-50/60 dark:bg-slate-900/60 px-3 py-1.5 text-[13.5px] leading-relaxed text-slate-800 dark:text-slate-200`}
-        style={{
-          gridTemplateColumns: `repeat(${Math.max(1, cells.length)}, minmax(0, 1fr))`,
-        }}
-      >
-        {cells.map((c, cIdx) => (
-          <span key={cIdx} className="truncate">
-            {cIdx === cells.length - 1 && isTail ? (
-              <>
-                <span>{c}</span>
-                <span ref={caretRef} aria-hidden="true" className="stream-caret" />
-              </>
-            ) : (
-              c
-            )}
-          </span>
-        ))}
-      </div>
-    );
-  }
-
-  const parsed = parseRawLineToDocNode(rawLine, `stream_${idx}`);
-  if (parsed.style === 'quote') {
-    if (parsed.boxVariant && parsed.boxVariant !== 'quote') {
-      quoteState.activeVariant = parsed.boxVariant;
-    } else if (quoteState.activeVariant) {
-      parsed.boxVariant = quoteState.activeVariant;
-    } else {
-      const inferred = classifyCalloutVariantFromText(parsed.text);
-      if (inferred !== 'quote') {
-        quoteState.activeVariant = inferred;
-        parsed.boxVariant = inferred;
-      }
-    }
-    if (!parsed.text.trim() && parsed.boxVariant && parsed.boxVariant !== 'quote') {
-      return null;
-    }
-  } else {
-    quoteState.activeVariant = undefined;
-  }
-
-  const lineDir = resolveContextualDirection(parsed.text || '', streamDir, {
-    anchorShortLabelsToDocDir: true,
-  });
-  const tier = getHierarchyTierTheme(parsed.style, parsed.indent);
-  const extraIndentPx =
-    !isHeadingStyle(parsed.style) && parsed.indent > 0
-      ? Math.min(parsed.indent, 4) * 14
-      : 0;
-
-  let bodyContent: React.ReactNode;
-  if (isTail) {
-    const clampedFresh = Math.min(parsed.text.length, Math.max(0, freshCount));
-    const settledCount = Math.max(0, parsed.text.length - clampedFresh);
-    const settledSlice = parsed.text.slice(0, settledCount);
-    const freshSlice = parsed.text.slice(settledCount);
-    bodyContent = (
-      <>
-        {settledSlice ? (
-          <span>
-            {renderCellFormattedText({
-              text: settledSlice,
-              boldRanges: parsed.boldRanges?.filter(([, e]) => e <= settledCount),
-            })}
-          </span>
-        ) : null}
-        {freshSlice ? (
-          <span className="text-sky-700 dark:text-sky-300 transition-colors">
-            {freshSlice}
-          </span>
-        ) : null}
-        <span ref={caretRef} aria-hidden="true" className="stream-caret" />
-      </>
-    );
-  } else {
-    bodyContent = renderCellFormattedText({
-      text: parsed.text,
-      boldRanges: parsed.boldRanges,
-    });
-  }
-
-  const animClass = isTail ? '' : 'stream-line-enter';
-
-  if (isHeadingStyle(parsed.style)) {
-    return (
-      <div key={`st_${idx}`} className={animClass}>
-        <div
-          dir={streamDir}
-          className={`textbook-curved-box ${tier.boxClass} px-3.5 py-2 sm:px-4 sm:py-2.5`}
-        >
-          <div dir={lineDir} className={tier.headingTextClass}>
-            {bodyContent}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (isListStyle(parsed.style)) {
-    const badgeLabel = formatStreamListBadge(parsed.style, parsed.marker);
-    const badgeDir = parsed.style === 'alpha_fa' ? 'rtl' : 'ltr';
-    return (
-      <div
-        key={`st_${idx}`}
-        dir={streamDir}
-        style={extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : undefined}
-        className={`${animClass} relative flex items-start gap-2.5 py-0.5`}
-      >
-        <span
-          aria-hidden="true"
-          dir={badgeDir}
-          className={`textbook-list-badge relative shrink-0 mt-[2px] min-w-[24px] h-[24px] px-1.5 inline-flex items-center justify-center text-[12px] font-bold leading-none ${tier.badgeClass}`}
-        >
-          {badgeLabel}
-        </span>
-        <div
-          dir={lineDir}
-          className="min-w-0 flex-1 pt-[1px] text-[15.5px] leading-[1.72] text-slate-900 dark:text-slate-100"
-        >
-          {bodyContent}
-        </div>
-      </div>
-    );
-  }
-
-  if (parsed.style === 'quote') {
-    const calloutTheme = getCalloutTheme(parsed.boxVariant);
-    return (
-      <div
-        key={`st_${idx}`}
-        style={extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : undefined}
-        className={animClass}
-      >
-        <div
-          dir={streamDir}
-          className={`textbook-curved-box ${calloutTheme.boxClass} px-3.5 py-2 my-0.5`}
-        >
-          <div dir={lineDir} className={`text-[15px] leading-[1.72] ${calloutTheme.textClass}`}>
-            {bodyContent}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      key={`st_${idx}`}
-      dir={streamDir}
-      style={extraIndentPx > 0 ? { paddingInlineStart: `${extraIndentPx}px` } : undefined}
-      className={`${animClass} py-[1px]`}
-    >
-      <div
-        dir={lineDir}
-        className="text-[15.5px] leading-[1.76] text-slate-900 dark:text-slate-100"
-      >
-        {bodyContent}
-      </div>
-    </div>
-  );
-}
-
-const NULL_CARET_REF: { current: HTMLSpanElement | null } = { current: null };
-
-const MemoStreamLine = memo(function MemoStreamLine({
-  rawLine,
-  idx,
-  streamDir,
-  activeQuoteVariant,
-}: {
-  rawLine: string;
-  idx: number;
-  streamDir: TextDirection;
-  activeQuoteVariant?: TextbookBoxVariant;
-}) {
-  return (
-    <>
-      {renderStreamLineElement({
-        rawLine,
-        idx,
-        isTail: false,
-        streamDir,
-        quoteState: { activeVariant: activeQuoteVariant },
-        caretRef: NULL_CARET_REF,
-        freshCount: 0,
-        streamRev: 0,
-      })}
-    </>
-  );
-});
-
-const LiveStreamingTextbookBlock = memo(function LiveStreamingTextbookBlock({
-  progress,
-  streamStore,
-  fallbackDir,
-  scrollContainerRef,
-}: {
-  progress: TextbookProgressState;
-  streamStore: LiveStreamStore;
-  fallbackDir: TextDirection;
-  scrollContainerRef: { current: HTMLDivElement | null };
-}) {
-  const stream = useSyncExternalStore(streamStore.subscribe, streamStore.getSnapshot);
-  const caretRef = useRef<HTMLSpanElement | null>(null);
-  const lastScrollAtRef = useRef(0);
-
-  // Strip trailing incomplete tag brackets only at the active typing tip (O(1) tail slice)
-  const displayRaw = useMemo(() => {
-    const raw = stream.text;
-    if (!raw) return '';
-    const tailStart = Math.max(0, raw.length - 160);
-    const tailClean = raw
-      .slice(tailStart)
-      .replace(/\[\[(?:IMAGE_BOX|TB_FIG)[^\]]*$/i, '')
-      .replace(/\[![A-Z_]*$/i, '');
-    return tailStart === 0 ? tailClean : raw.slice(0, tailStart) + tailClean;
-  }, [stream.text]);
-
-  // Sample up to 1,200 chars so direction never rescans massive streams per token frame
-  const dirSample = displayRaw.slice(0, 1200);
-  const streamDir = useMemo(
-    () => (dirSample.trim() ? detectDocumentDirection(dirSample) : fallbackDir),
-    [dirSample, fallbackDir]
-  );
-
-  useEffect(() => {
-    const now = Date.now();
-    if (now - lastScrollAtRef.current < 120) return;
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    const distToBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight;
-    if (distToBottom < 220) {
-      lastScrollAtRef.current = now;
-      container.scrollTop = container.scrollHeight;
-    }
-  }, [stream.rev, scrollContainerRef]);
-
-  const lastNewlineIdx = displayRaw.lastIndexOf('\n');
-  const completedRaw = lastNewlineIdx === -1 ? '' : displayRaw.slice(0, lastNewlineIdx);
-  const tailRaw = lastNewlineIdx === -1 ? displayRaw : displayRaw.slice(lastNewlineIdx + 1);
-  const prefixBeforeTailLen = lastNewlineIdx === -1 ? 0 : lastNewlineIdx + 1;
-
-  // Track lightweight quote context metadata so MemoStreamLine skips re-rendering lines 0..N-2
-  const completedMeta = useMemo(() => {
-    if (lastNewlineIdx === -1) {
-      return {
-        items: [] as Array<{ rawLine: string; activeQuoteVariant?: TextbookBoxVariant }>,
-        trailingQuoteVariant: undefined as TextbookBoxVariant | undefined,
-      };
-    }
-    const lines = completedRaw.split('\n');
-    let activeVariant: TextbookBoxVariant | undefined;
-    const items = lines.map((rawLine, idx) => {
-      const incomingVariant = activeVariant;
-      const trimmed = rawLine.trim();
-      if (!trimmed) {
-        activeVariant = undefined;
-      } else if (/^>\s*/.test(trimmed)) {
-        const parsed = parseRawLineToDocNode(rawLine, `stream_q_${idx}`);
-        if (parsed.style === 'quote') {
-          if (parsed.boxVariant && parsed.boxVariant !== 'quote') {
-            activeVariant = parsed.boxVariant;
-          } else if (!activeVariant) {
-            const inferred = classifyCalloutVariantFromText(parsed.text);
-            if (inferred !== 'quote') {
-              activeVariant = inferred;
-            }
-          }
-        } else {
-          activeVariant = undefined;
-        }
-      } else {
-        activeVariant = undefined;
-      }
-      return { rawLine, activeQuoteVariant: incomingVariant };
-    });
-    return { items, trailingQuoteVariant: activeVariant };
-  }, [completedRaw, lastNewlineIdx]);
-
-  const rawTailFreshCount = Math.max(
-    0,
-    Math.min(
-      tailRaw.length,
-      displayRaw.length - Math.max(prefixBeforeTailLen, stream.settledLen)
-    )
-  );
-  const tailElement = renderStreamLineElement({
-    rawLine: tailRaw,
-    idx: completedMeta.items.length,
-    isTail: true,
-    streamDir,
-    quoteState: { activeVariant: completedMeta.trailingQuoteVariant },
-    caretRef,
-    freshCount: rawTailFreshCount,
-    streamRev: stream.rev,
-  });
+function WateryPredictionBlock({ progress }: { progress: TextbookProgressState }) {
+  const waveHeadingStyle = { '--wave-idx': 0 } as CSSProperties;
+  const lineWidths = ['w-[96%]', 'w-[89%]', 'w-[74%]', 'w-[93%]', 'w-[62%]'];
 
   return (
     <div
       contentEditable={false}
       role="status"
       aria-live="polite"
-      data-streaming-preview={progress.kind}
-      dir={streamDir}
-      className="clear-both my-2 space-y-2 select-none"
+      data-watery-prediction={progress.kind}
+      className="clear-both my-4 px-5 py-5 watery-prediction-surface select-none"
     >
-      <div
-        dir="ltr"
-        className="inline-flex items-center gap-2 rounded-full border border-sky-200/80 dark:border-sky-800/70 bg-sky-50/75 dark:bg-sky-950/35 px-3 py-1 text-[11.5px] font-medium text-sky-800 dark:text-sky-200"
-      >
-        <span aria-hidden="true" className="w-2 h-2 rounded-full bg-sky-500 stream-live-dot" />
+      <div aria-hidden="true" className="watery-caustic-a" />
+      <div aria-hidden="true" className="watery-caustic-b" />
+      <div aria-hidden="true" className="watery-teleport-crest" />
+
+      <div className="relative z-10 mb-3.5 text-xs font-medium text-sky-900/85 dark:text-sky-100/90">
         <span>{progress.stageLabel}</span>
       </div>
 
-      {displayRaw.trim().length === 0 ? (
-        <div dir={streamDir} className="px-1 py-1 text-[15.5px] text-slate-500 dark:text-slate-400">
-          <span ref={caretRef} aria-hidden="true" className="stream-caret" />
-        </div>
-      ) : (
-        <div className="space-y-1.5">
-          {completedMeta.items.map((item, idx) => (
-            <MemoStreamLine
-              key={idx}
-              rawLine={item.rawLine}
-              idx={idx}
-              streamDir={streamDir}
-              activeQuoteVariant={item.activeQuoteVariant}
-            />
-          ))}
-          {tailElement}
-        </div>
-      )}
+      <div aria-hidden="true" className="relative z-10 space-y-2.5">
+        <div style={waveHeadingStyle} className="watery-predict-heading w-[54%] mb-3" />
+        {lineWidths.map((widthClass, idx) => (
+          <div
+            key={idx}
+            style={{ '--wave-idx': idx + 1 } as CSSProperties}
+            className={`watery-predict-line ${widthClass}`}
+          />
+        ))}
+      </div>
     </div>
   );
-});
+}
 
 // ============================================================================
 // Main TextbookTab Component
@@ -1394,21 +991,6 @@ export function TextbookTab({
     null
   );
   const [analyzeProgress, setAnalyzeProgress] = useState<TextbookProgressState | null>(null);
-  const liveStreamSnapshotRef = useRef<LiveStreamDisplayState>({
-    text: '',
-    settledLen: 0,
-    rev: 0,
-  });
-  const liveStreamListenersRef = useRef<Set<() => void>>(new Set());
-  const liveStreamStoreRef = useRef<LiveStreamStore>({
-    subscribe: (listener) => {
-      liveStreamListenersRef.current.add(listener);
-      return () => {
-        liveStreamListenersRef.current.delete(listener);
-      };
-    },
-    getSnapshot: () => liveStreamSnapshotRef.current,
-  });
   const [arrivingNodeStagger, setArrivingNodeStagger] = useState<Record<string, number>>(
     {}
   );
@@ -1437,13 +1019,6 @@ export function TextbookTab({
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const arriveClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const streamChunksRef = useRef<{
-    order: string[];
-    map: Record<string, string>;
-    done: Set<string>;
-  }>({ order: [], map: {}, done: new Set() });
-  const streamFlushRafRef = useRef<number | null>(null);
-  const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSaveRef = useRef(false);
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
@@ -1592,7 +1167,7 @@ export function TextbookTab({
       lineRefs.current,
       targetSel
     );
-  }, [docNodes]);
+  });
 
   // Measure line snap targets on pointer-drag initiation for figures
   useLayoutEffect(() => {
@@ -1712,14 +1287,6 @@ export function TextbookTab({
         clearTimeout(arriveClearTimerRef.current);
         arriveClearTimerRef.current = null;
       }
-      if (streamFlushTimerRef.current !== null) {
-        clearTimeout(streamFlushTimerRef.current);
-        streamFlushTimerRef.current = null;
-      }
-      if (streamFlushRafRef.current !== null) {
-        cancelAnimationFrame(streamFlushRafRef.current);
-        streamFlushRafRef.current = null;
-      }
       if (pendingSaveRef.current) {
         pendingSaveRef.current = false;
         const payload = buildTextbookPayload(latestRef.current);
@@ -1727,87 +1294,6 @@ export function TextbookTab({
       }
     };
   }, [chatId]);
-
-  const computeOrderedStreamText = (): string => {
-    const { order, map, done } = streamChunksRef.current;
-    const parts: string[] = [];
-    for (const key of order) {
-      const val = map[key] || '';
-      if (done.has(key)) {
-        if (val.trim()) parts.push(val);
-        continue;
-      }
-      if (val) parts.push(val);
-      break;
-    }
-    return parts.join('\n\n');
-  };
-
-  const emitLiveStreamSnapshot = (next: LiveStreamDisplayState) => {
-    liveStreamSnapshotRef.current = next;
-    liveStreamListenersRef.current.forEach((listener) => listener());
-  };
-
-  const flushLiveStream = () => {
-    streamFlushRafRef.current = null;
-    const nextText = computeOrderedStreamText();
-    const prev = liveStreamSnapshotRef.current;
-    if (nextText === prev.text) return;
-
-    const lastNlIdx = nextText.lastIndexOf('\n');
-    const tailLineStart = lastNlIdx === -1 ? 0 : lastNlIdx + 1;
-    // Highlight only recent tail tokens without scanning the entire accumulated string
-    const settledLen = Math.max(tailLineStart, nextText.length - 48);
-    emitLiveStreamSnapshot({ text: nextText, settledLen, rev: prev.rev + 1 });
-  };
-
-  const scheduleLiveStreamFlush = () => {
-    if (streamFlushTimerRef.current !== null || streamFlushRafRef.current !== null) return;
-    streamFlushTimerRef.current = setTimeout(() => {
-      streamFlushTimerRef.current = null;
-      streamFlushRafRef.current = requestAnimationFrame(flushLiveStream);
-    }, 65);
-  };
-
-  const resetLiveStream = (orderedKeys: string[] = []) => {
-    if (streamFlushTimerRef.current !== null) {
-      clearTimeout(streamFlushTimerRef.current);
-      streamFlushTimerRef.current = null;
-    }
-    if (streamFlushRafRef.current !== null) {
-      cancelAnimationFrame(streamFlushRafRef.current);
-      streamFlushRafRef.current = null;
-    }
-    streamChunksRef.current = {
-      order: [...orderedKeys],
-      map: {},
-      done: new Set(),
-    };
-    emitLiveStreamSnapshot({ text: '', settledLen: 0, rev: 0 });
-  };
-
-  const appendLiveStreamDelta = (key: string, delta: string) => {
-    if (!delta) return;
-    const store = streamChunksRef.current;
-    if (!store.order.includes(key)) store.order.push(key);
-    store.map[key] = (store.map[key] || '') + delta;
-    scheduleLiveStreamFlush();
-  };
-
-  const clearLiveStreamSegment = (key: string) => {
-    const store = streamChunksRef.current;
-    store.map[key] = '';
-    store.done.delete(key);
-    scheduleLiveStreamFlush();
-  };
-
-  const completeLiveStreamSegment = (key: string, finalText?: string) => {
-    const store = streamChunksRef.current;
-    if (!store.order.includes(key)) store.order.push(key);
-    if (finalText !== undefined) store.map[key] = finalText;
-    store.done.add(key);
-    scheduleLiveStreamFlush();
-  };
 
   const persistSnapshot = async (
     snapshot: TextbookSnapshot,
@@ -2069,12 +1555,9 @@ export function TextbookTab({
 
     if (packageMarkdown.trim()) {
       const isSingleStep = Boolean(options?.singleStep);
-      // Fast 7.5k char chunks stream quickly, never exceed output limits, and recover cleanly on retry
-      const chunks = chunkMarkdownForFormatFix(packageMarkdown, 7500);
+      // Use reliable 14k char chunks internally even in singleStep UI mode so huge .docx/.txt files never hit Gemini output truncation
+      const chunks = chunkMarkdownForFormatFix(packageMarkdown, isSingleStep ? 14000 : 18000);
       const baseContext = extractTextbookContextHint(beforeBlocksForContext);
-
-      const orderedKeys = chunks.map((_, idx) => `fmt_${idx}`);
-      resetLiveStream(orderedKeys);
 
       if (isSingleStep) {
         setAnalyzeProgress({
@@ -2086,38 +1569,28 @@ export function TextbookTab({
         });
 
         const fixedParts = new Array<string>(chunks.length);
-        const CONCURRENCY = 2;
+        const CONCURRENCY = 3;
         for (let batchStart = 0; batchStart < chunks.length; batchStart += CONCURRENCY) {
           const batch = chunks.slice(batchStart, batchStart + CONCURRENCY);
           await Promise.all(
             batch.map(async (chunkText, localIdx) => {
               const globalIdx = batchStart + localIdx;
-              const segKey = `fmt_${globalIdx}`;
               const chunkContext =
                 globalIdx === 0
                   ? baseContext || undefined
                   : chunks[globalIdx - 1].slice(-900) || undefined;
               try {
-                const fixedRes = await talkApi.fixTextbookFormat(
-                  {
-                    markdown: chunkText,
-                    precedingContext: chunkContext,
-                    model: geminiModelRef.current,
-                  },
-                  {
-                    onDelta: (delta) => appendLiveStreamDelta(segKey, delta),
-                    onReset: () => clearLiveStreamSegment(segKey),
-                  }
-                );
-                const resolved = (fixedRes.markdown || chunkText).trim();
-                fixedParts[globalIdx] = resolved;
-                completeLiveStreamSegment(segKey, resolved);
+                const fixedRes = await talkApi.fixTextbookFormat({
+                  markdown: chunkText,
+                  precedingContext: chunkContext,
+                  model: geminiModelRef.current,
+                });
+                fixedParts[globalIdx] = (fixedRes.markdown || chunkText).trim();
               } catch (err) {
                 formatErrorMessage =
                   formatErrorMessage ||
                   (err instanceof Error ? err.message : 'AI formatting could not complete.');
                 fixedParts[globalIdx] = chunkText.trim();
-                completeLiveStreamSegment(segKey, fixedParts[globalIdx]);
               }
             })
           );
@@ -2128,7 +1601,6 @@ export function TextbookTab({
         let prevChunkContext = baseContext;
 
         for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-          const segKey = `fmt_${cIdx}`;
           setAnalyzeProgress({
             kind: 'images',
             anchorIndex: anchorIdx,
@@ -2140,27 +1612,19 @@ export function TextbookTab({
                 : options?.stageLabel || 'fixing the format',
           });
           try {
-            const fixedRes = await talkApi.fixTextbookFormat(
-              {
-                markdown: chunks[cIdx],
-                precedingContext: prevChunkContext || undefined,
-                model: geminiModelRef.current,
-              },
-              {
-                onDelta: (delta) => appendLiveStreamDelta(segKey, delta),
-                onReset: () => clearLiveStreamSegment(segKey),
-              }
-            );
+            const fixedRes = await talkApi.fixTextbookFormat({
+              markdown: chunks[cIdx],
+              precedingContext: prevChunkContext || undefined,
+              model: geminiModelRef.current,
+            });
             const part = (fixedRes.markdown || chunks[cIdx]).trim();
             fixedParts.push(part);
-            completeLiveStreamSegment(segKey, part);
             prevChunkContext = part.slice(-1000);
           } catch (err) {
             formatErrorMessage =
               formatErrorMessage ||
               (err instanceof Error ? err.message : 'AI formatting could not complete.');
             fixedParts.push(chunks[cIdx]);
-            completeLiveStreamSegment(segKey, chunks[cIdx]);
             prevChunkContext = chunks[cIdx].slice(-1000);
           }
         }
@@ -2198,7 +1662,6 @@ export function TextbookTab({
       createId('tbb')
     );
 
-    resetLiveStream();
     setAnalyzeProgress({
       kind: 'website',
       anchorIndex: sel.startLineIdx,
@@ -2303,7 +1766,6 @@ export function TextbookTab({
     } catch (err) {
       setAnalyzeNotice((err as Error).message || 'Could not scrape that website URL.');
     } finally {
-      resetLiveStream();
       setAnalyzeProgress(null);
     }
   };
@@ -2545,7 +2007,6 @@ export function TextbookTab({
         }
       } finally {
         if (!hasVisualFiles) {
-          resetLiveStream();
           setAnalyzeProgress(null);
         }
       }
@@ -2740,11 +2201,8 @@ export function TextbookTab({
       }
 
       const totalItems = preparedItems.length;
-      resetLiveStream(preparedItems.map((_, idx) => `page_${idx}`));
-
       for (let idx = 0; idx < totalItems; idx++) {
         const item = preparedItems[idx];
-        const pageKey = `page_${idx}`;
 
         setAnalyzeProgress({
           kind: 'images',
@@ -2766,22 +2224,15 @@ export function TextbookTab({
         let pageErr: unknown = null;
 
         for (let attempt = 0; attempt < 2; attempt++) {
-          if (attempt > 0) clearLiveStreamSegment(pageKey);
           try {
-            analysis = await talkApi.analyzeTextbookPage(
-              {
-                imageDataUrl: item.dataUrl,
-                mimeType: item.mimeType,
-                pageNumber: nextPageNumber,
-                documentContext: documentContext || undefined,
-                model: geminiModelRef.current,
-                batchGuidance,
-              },
-              {
-                onDelta: (delta) => appendLiveStreamDelta(pageKey, delta),
-                onReset: () => clearLiveStreamSegment(pageKey),
-              }
-            );
+            analysis = await talkApi.analyzeTextbookPage({
+              imageDataUrl: item.dataUrl,
+              mimeType: item.mimeType,
+              pageNumber: nextPageNumber,
+              documentContext: documentContext || undefined,
+              model: geminiModelRef.current,
+              batchGuidance,
+            });
             break;
           } catch (err) {
             pageErr = err;
@@ -2796,7 +2247,6 @@ export function TextbookTab({
         }
 
         if (!analysis) {
-          completeLiveStreamSegment(pageKey, '');
           failedMessages.push(
             (pageErr as Error)?.message ||
               `Could not extract text from ${item.name || 'image'}.`
@@ -2844,31 +2294,15 @@ export function TextbookTab({
             runningPageCount = nextPageNumber;
             rawPackageBlocks.push(...pageBlocks);
           }
-          const pageFinalPreview = pageBlocks
-            .map((b) =>
-              b.type === 'figure'
-                ? `[[IMAGE_BOX: ${(b.caption || '').trim()}]]`
-                : b.content || ''
-            )
-            .filter(Boolean)
-            .join('\n\n');
-          completeLiveStreamSegment(pageKey, pageFinalPreview);
         }
       }
 
       if (rawPackageBlocks.length > 0) {
-        // Single-page scans are already structured verbatim by analyzeTextbookPageWithGemini; skip duplicate AI pass
-        const fixedPackageBlocks =
-          totalItems <= 1
-            ? rawPackageBlocks
-            : (
-                await runAiTextbookFormatFix(
-                  rawPackageBlocks,
-                  activeSel.startLineIdx,
-                  contextBefore,
-                  { singleStep: true, stageLabel: 'fixing the format' }
-                )
-              ).fixedBlocks;
+        const { fixedBlocks: fixedPackageBlocks } = await runAiTextbookFormatFix(
+          rawPackageBlocks,
+          activeSel.startLineIdx,
+          contextBefore
+        );
         const normalizedPackage = dedupeAdjacentFigureCaptions(
           normalizeTextbookHeadingHierarchy(
             mergeContinuousTextbookBlocks(fixedPackageBlocks)
@@ -2910,7 +2344,6 @@ export function TextbookTab({
     } catch (err) {
       setAnalyzeNotice((err as Error).message || 'Failed to extract text from file.');
     } finally {
-      resetLiveStream();
       setAnalyzeProgress(null);
     }
   };
@@ -3762,14 +3195,12 @@ export function TextbookTab({
   }
 
   const documentDir = useMemo<TextDirection>(() => {
-    const samples: string[] = [];
-    for (let i = 0; i < visibleNodes.length && samples.length < 40; i++) {
-      const n = visibleNodes[i];
-      const txt = n.kind === 'line' ? n.text : n.caption || '';
-      if (txt) samples.push(txt);
-    }
-    if (samples.length === 0) return 'ltr';
-    return detectDocumentDirection(samples.join('\n'));
+    const sample = visibleNodes
+      .map((n) => (n.kind === 'line' ? n.text : n.caption || ''))
+      .filter(Boolean)
+      .join('\n');
+    if (!sample.trim()) return 'ltr';
+    return detectDocumentDirection(sample);
   }, [visibleNodes]);
 
   const visualTree = useMemo(() => buildDocVisualTree(visibleNodes), [visibleNodes]);
@@ -3813,9 +3244,9 @@ export function TextbookTab({
   // Render Helpers for 2px Curved Boxes + Downward Rails + Figures
   // ============================================================================
 
-  const registerLineRef = useCallback((lineId: string, el: HTMLElement | null) => {
+  const registerLineRef = (lineId: string, el: HTMLElement | null) => {
     lineRefs.current[lineId] = el;
-  }, []);
+  };
 
   const renderFigureNode = (node: TextbookDocFigureNode, nodeIdx: number) => {
     const fig = node.figureId ? figureMap.get(node.figureId) : undefined;
@@ -3977,7 +3408,7 @@ export function TextbookTab({
       <div key={node.id} contentEditable={false} className="select-none">
         {showPlaceholderBefore ? renderExactDragPlaceholder() : null}
         <motion.figure
-          layout={false}
+          layout={!activeFigureDrag}
           transition={{ layout: SPRING_LAYOUT }}
           ref={(el) => {
             nodeRefs.current[node.id] = el;
@@ -4737,12 +4168,7 @@ export function TextbookTab({
                   : null}
 
                 {!activeFigureDrag && isAnalyzing && analyzeProgress ? (
-                  <LiveStreamingTextbookBlock
-                    progress={analyzeProgress}
-                    streamStore={liveStreamStoreRef.current}
-                    fallbackDir={documentDir}
-                    scrollContainerRef={scrollContainerRef}
-                  />
+                  <WateryPredictionBlock progress={analyzeProgress} />
                 ) : null}
               </div>
             </div>
